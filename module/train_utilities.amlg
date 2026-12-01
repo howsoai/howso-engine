@@ -924,6 +924,7 @@
 			new_payload .null
 			start 0
 			end -1
+			ts_selected_case_indices .null
 		)
 
 		(while (> num_new 0)
@@ -938,10 +939,25 @@
 					)
 				start (+ end 1)
 				end (+ start num_to_train -1)
+			))
+
+			;don't split time series in middle of a series,
+			;determines which entire series to train each iteration by setting 'ts_selected_case_indices'
+			(if !tsTimeFeature
+				(call !GroupTimeSeriesTrainPayloadBySeries (assoc
+					must_match_or_exceed_chunk_size (not (and !autoAblationEnabled (size !autoHierarchyIds)))
+				))
+			)
+
+			(assign (assoc
 				new_payload
 					(call train (assoc
-						;TODO: 26293: don't split time series in middle of a series
-						cases (unzip cases (range start end))
+						cases
+							(if !tsTimeFeature
+								(unzip cases ts_selected_case_indices)
+
+								(unzip cases (range start end))
+							)
 						features features
 						derived_features derived_features
 						session session
@@ -956,6 +972,11 @@
 				start_index (if start_index (+ start_index num_to_train))
 				num_new (- num_new num_to_train)
 			))
+
+			;since time series plucks misc chunks of cases from the payload, the payload itself must be modified
+			(if !tsTimeFeature
+				(assign (assoc cases (remove cases ts_selected_case_indices) ))
+			)
 
 			;accumulate payload
 			(call !AccumulateTrainPayloads)
@@ -1002,5 +1023,106 @@
 				)
 			]
 	))
+
+	!GroupTimeSeriesTrainPayloadBySeries
+	(let
+		(assoc
+			feature_index_map (zip features (indices features))
+			id_indices (unzip feature_index_map (get !tsFeaturesMap "series_id_features"))
+			all_ids_cases (map (lambda (unzip (current_value) id_indices)) cases)
+			unique_ids_list (values all_ids_cases .true)
+			series_size_map
+				(map
+					(lambda (size
+						(filter (lambda (= (current_index 1) (current_value))) all_ids_cases)
+					))
+					(zip unique_ids_list)
+				)
+		)
+
+		(declare (assoc
+			chunk_size num_to_train
+
+			num_keys (size series_size_map)
+			total_rows (apply "+" series_size_map)
+
+			; Calculate number of groups, ensuring:
+			; 1. At least 1 group.
+			; 2. Each group targets chunk_size rows.
+			num_groups_by_size (ceil (max 1 (/ total_rows chunk_size)))
+			num_groups_by_keys (max 1 num_keys)
+			num_groups (min num_groups_by_size num_groups_by_keys)
+			nominal_rows_per_group (/ total_rows num_groups)
+
+			; Initialize groups and their running totals
+			groups (range [] 1 num_groups 1)
+			group_totals (range 0 1 num_groups 1)
+
+			;Stable sort by value only - preserves input order for ties, reverse (largest to smallest)
+			sorted_keys
+				(sort
+					(lambda
+						(< (get series_size_map (current_value)) (get series_size_map (current_value 1)) )
+					)
+					(indices series_size_map)
+				)
+		))
+
+		; Greedy bin packing: assign each key to the group with smallest
+		; current total. When multiple groups have the same minimum total.
+		(map
+			(lambda (let
+				(assoc
+					key (current_value 1)
+					bucket_idx (first (index_min group_totals))
+				)
+				(accum "groups" [bucket_idx] key)
+				(accum "group_totals" [bucket_idx] (get series_size_map key))
+			))
+			sorted_keys
+		)
+
+		(declare (assoc selected_series_group (first groups) ))
+
+		(if (and
+				must_match_or_exceed_chunk_size
+				(< (first group_totals) chunk_size)
+			)
+			(let
+				(assoc
+					unselected_series_set (remove (zip sorted_keys) selected_series_group)
+					needed_size (- chunk_size (first group_totals))
+					keys_ascending (reverse (indices unselected_series_set))
+				)
+				(declare (assoc
+					padding_index
+						(while (< (get series_size_map (get keys_ascending (current_index))) needed_size)
+							(current_index)
+						)
+				))
+
+				;pad the selected group with the smallest unselected series to have enough cases for the chunk size
+				(accum (assoc
+					selected_series_group (get keys_ascending (+ 1 padding_index))
+				))
+			)
+		)
+
+		(declare (assoc
+			selected_series_group_set (zip selected_series_group)
+			ts_selected_case_indices
+				;compute indices of cases for the series ids listed in 'selected_series_group'
+				(filter
+					(lambda
+						(contains_index selected_series_group_set (get all_ids_cases (current_value)))
+					)
+					(indices all_ids_cases)
+				)
+		))
+
+		(assign (assoc
+			num_to_train (size ts_selected_case_indices)
+		))
+	)
 
 }
