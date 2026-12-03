@@ -1533,6 +1533,7 @@
 	;Selects or interpolates a set of reaction cases
 	; If the feature is categorical, then it selects the case according distance.
 	; If the feature is continuous, then the feature value is computed from a weighted average of values of each case
+	; The influential cases are found by !QueryInfluentialCases
 	;
 	; context_features: list of context features
 	; context_values: list of current values of each context
@@ -1552,163 +1553,68 @@
 	(declare
 		(assoc
 			custom_extra_filtering_queries (list)
-
-			not_null_features_queries
-				;if context features must not be null, we want only find cases that have the same set of features that are not null
-				(if match_on_context_features
-					(let
-						(assoc
-							not_null_features
-								(filter
-									(lambda
-										(!= .null (get context_values (current_index)))
-									)
-									context_features
-								)
-						)
-
-						(apply
-							(lambda (append))
-							(map
-								(lambda (query_not_equals (get_value (current_value)) .null))
-								not_null_features
-							)
-						)
-					)
-
-					;else there are no null case values
-					(list)
-				)
-			dependent_queries_list
-				(if action_feature_is_dependent
-					(call !ComputeDependentQueries (assoc
-						action_feature (first action_features)
-						context_features context_features
-						context_values context_values
-					))
-					(list)
-				)
-			k_parameter (get data_params_map "k")
-			feature_deviations (get data_params_map "featureDeviations")
-			feature_weights
-				(if (= .null (get data_params_map "featureProbabilitiesMap"))
-					(get data_params_map "featureWeights")
-					(get data_params_map "featureProbabilitiesMap")
-				)
-
-			;check if action_feature has nulls, if not, the no need to filter them out since they don't exist
-			;else action_feature does have nulls, filter them out since nulls function as true
-			ignore_null_action_feature
-				;don't need to filter out inactive features since they are all null
-				(if (and (not allow_nulls) (not (contains_index !inactiveFeaturesMap (first action_features))) )
-					(!= .false (get !featureNullRatiosMap (list (first action_features) "has_nulls")) )
-
-					;else nulls are allowed
-					.false
-				)
 			has_details .false
-			restore_contexts .false
-			unmodified_context_features .null
-			unmodified_context_values .null
-			;the time-series future-filtering queries added to custom_extra_filtering_queries, tracked separately so that
-			;density-based details (distance contribution, similarity conviction) can exclude them
-			react_time_series_filter_queries (list)
 		)
 
 		(if (contains_index !inactiveFeaturesMap (first action_features))
 			(conclude (get !inactiveFeaturesMap (first action_features)) )
 		)
 
-		;for all time series where the time feature is a context,
-		;filter out future data based on whether the time feature is universal
-		(if !tsTimeFeature
+		;leaving out the series of the contexts is not a constraint of !QueryInfluentialCases, pass it as filtering queries
+		(if (and !tsTimeFeature leave_series_out)
 			(let
 				(assoc context_map (zip context_features context_values) )
-				(if (not impute_react)
-					(if (contains_index context_map !tsTimeFeature)
-						(seq
-							(assign (assoc react_time_series_filter_queries (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
-							(accum (assoc custom_extra_filtering_queries react_time_series_filter_queries ))
+				(accum (assoc
+					custom_extra_filtering_queries
+						(map
+							(lambda (query_not_equals (current_value) (get context_map (current_value))) )
+							(indices (keep
+								context_map
+								(get !tsFeaturesMap "series_id_features")
+							))
 						)
-					)
-				)
-				(if leave_series_out
-					(accum (assoc
-						custom_extra_filtering_queries
-							(map
-								(lambda (query_not_equals (current_value) (get context_map (current_value))) )
-								(indices (keep
-									context_map
-									(get !tsFeaturesMap "series_id_features")
-								))
-							)
-					))
-				)
+				))
 			)
 		)
 
-		;use dynamic deviations subtrainee if present
-		(if (get data_params_map "subtraineeName")
-			(call !UseDynamicDeviationsAndWeights (assoc
-				context_features context_features
-				context_values context_values
-				data_params_map data_params_map
-			))
-		)
-
-		;if the action feature being predicted is the cluster id feature, compute and use SC and DC in the context of the react
-		(if (size !clusteringParametersMap)
-			(if (= (first action_features) (get !clusteringParametersMap "feature"))
-				(if existing_case_id
-					(conclude (call !PreparePredictionClusterId))
-
-					(call !PreparePredictionClusterId)
-				)
+		;when predicting the cluster id of an existing case, output the cluster id stored in the case
+		(if (and
+				existing_case_id
+				(size !clusteringParametersMap)
+				(= (first action_features) (get !clusteringParametersMap "feature"))
 			)
+			(conclude (call !PreparePredictionClusterId))
 		)
 
 		(declare (assoc
-			fanout_features_queries
-				(if filter_fanout_values
-					(call !ConstructFanoutFeaturesQueries (assoc
-						predicting_features [(first action_features)]
-						case_id ignore_case
-						;case_value_map is used if ignore_case is null
-						case_value_map (zip context_features context_values)
-					))
-				)
-		))
-
-		(declare (assoc
-			;reference the code in !ReactionQuery
-			local_data_cases_tuple @(target .true "!ReactionQuery")
-		))
-
-		(if goal_features
-			(assign (assoc
-				local_data_cases_tuple
-					(call !UpdateLocalInfluencesForGoals (assoc
-						case_ids (first local_data_cases_tuple)
-						feature_weights feature_weights
+			local_data_cases_tuple
+				;without contexts the expected value is used below, but details still need the query's constraints
+				(if (or (size context_features) has_details)
+					(call !QueryInfluentialCases (assoc
 						context_features context_features
 						context_values context_values
+						action_feature (first action_features)
+						data_params_map data_params_map
+						ignore_case ignore_case
+						focal_case focal_case
+						match_on_context_features match_on_context_features
+						allow_nulls allow_nulls
+						has_dependent_features has_dependent_features
+						use_differential_privacy use_differential_privacy
+						filter_fanout_values filter_fanout_values
+						impute_react impute_react
+						prepare_cluster_id_contexts .true
+						user_specified_constraints_query user_specified_constraints_query
 						custom_extra_filtering_queries custom_extra_filtering_queries
-						dt_parameter (get data_params_map "dt")
-						query_label "!ReactionQuery"
+						goal_features_map goal_features_map
+						tie_break_random_seed tie_break_random_seed
+						weight_feature weight_feature
+						use_case_weights use_case_weights
+						has_details has_details
 					))
-			))
-		)
-
-		;if contexts were modified by clustering, restore them to their original unmodified values
-		(if restore_contexts
-			(assign (assoc
-				context_features unmodified_context_features
-				context_values unmodified_context_values
-			))
-		)
-
-		;populate filtering_queries for details if necessary
-		(if has_details (call !PopulateFilteringQueriesForDetails) )
+					[[] [] []]
+				)
+		))
 
 		;if there is no context or local data, calculate the expected value
 		(if (or
@@ -1778,45 +1684,332 @@
 		)
 	)
 
-	;macro for the react query used by !GenerateReaction
-	!ReactionQuery
-	(compute_on_contained_entities
-		not_null_features_queries
-		;if ignoring null action feature, query for cases where action feature is not null
-		(if ignore_null_action_feature
-			(query_not_equals (first action_features) .null)
-			.null
+	;Queries for the influential cases (the local model) of the given contexts. This is the canonical reaction query: it
+	;applies all of the query constraints used for predictions: non-null context matching, filtering of null action values,
+	;dependent features, fanout features, time-series future-case filtering, user-specified constraints, ignored and focal
+	;cases, dynamic deviations, clustering contexts and goal features. Callers that need other constraints, such as leaving
+	;out a time series, pass them in custom_extra_filtering_queries.
+	;
+	;The output is the query's own output, nothing is normalized or interpolated. With the default dt from the dataset
+	;parameters the weights are influence weights; pass dt_parameter to query for something else, such as 1 for distances
+	;or "surprisal" for surprisals.
+	;
+	;The constraints specific to an action feature (null action values, dependent features, fanout, clustering) are only
+	;applied when action_feature is given, which also selects its feature weights and deviations. Without an action feature
+	;this is a query on the contexts alone, using the given (or targetless) dataset parameters.
+	;
+	;parameters:
+	; context_features: list of context features
+	; context_values: list of values corresponding to context_features
+	; action_feature: the feature being predicted
+	; data_params_map: assoc of dataset parameters to use. If null, they are selected for action_feature and context_features
+	; k_parameter: k to use in place of the one in data_params_map
+	; p_parameter: p to use in place of the one in data_params_map
+	; dt_parameter: distance transform to use in place of the one in data_params_map
+	; ignore_case: case id to exclude from the query
+	; focal_case: case id to exclude along with ignore_case, only applied when ignore_case is set
+	; match_on_context_features: flag, if true will only query cases that are not null for each context with a non-null value
+	; allow_nulls: flag, if true will not filter out cases with a null value for action_feature
+	; has_dependent_features: flag, if true applies the dependent feature constraints when action_feature has dependents
+	; use_differential_privacy: flag, used when computing the bounds of dependent continuous contexts
+	; filter_fanout_values: flag, if true will filter out cases that share fanout values with the context case
+	; fanout_case_id: id of the case whose fanout values are filtered out. Defaults to ignore_case, and if neither is
+	;		set the fanout values are taken from the contexts
+	; impute_react: flag, if true will not filter out future cases for time-series
+	; prepare_cluster_id_contexts: flag, if true and predicting the clustering feature, will add the distance contribution
+	;		and similarity conviction of the contexts to the contexts, as reacts do
+	; skip_dynamic_deviations: flag, if true will not use the dynamic deviations subtrainee. For callers that already
+	;		applied it and pass the resulting feature_weights and feature_deviations
+	; user_specified_constraints_query: list of queries built from user-specified constraints
+	; custom_extra_filtering_queries: list of additional filtering queries
+	; constraint_queries: list of queries to use as the only constraints, in place of all those built here, such as the
+	;		filtering_queries a react cached for its details
+	; goal_features_map: assoc of goal features that re-weight the local data, same format as in !ReactDiscriminative
+	; tie_break_random_seed: the random number seed to use to break ties for equal distances
+	; weight_feature: name of the feature whose values to use as case weights
+	; use_case_weights: flag, if true will scale influence weights by case weights. If null, case weights are used when
+	;		the selected dataset parameters were analyzed with them
+	; valid_weight_feature: flag, whether weight_feature is used in the query. If null, it and use_case_weights are
+	;		resolved from the dataset parameters. For callers that already resolved them
+	; feature_weights: feature weights to use in place of the ones in data_params_map
+	; feature_deviations: feature deviations to use in place of the ones in data_params_map
+	; weight_selection: feature or list of features whose feature weights to use, in place of action_feature's. An empty
+	;		list selects none, as the query does without an action_feature
+	; numerical_precision: numerical precision of the query, in place of !numericalPrecision
+	; has_details: flag, used by !GenerateReaction. If true, populates the filtering_queries of the calling react's details
+	;		with this query's constraints, so that details can query the same local data
+	;
+	;returns: the query's sorted tuple: [case ids, weights, action_feature values], or [case ids, weights] without an
+	;	action_feature. Without contexts every case is equally similar, so k arbitrary cases are returned: callers that
+	;	need a fallback, such as the expected value, check for contexts (or an inactive action_feature) before calling this.
+	!QueryInfluentialCases
+	(declare
+		(assoc
+			context_features (list)
+			context_values (list)
+			action_feature .null
+			data_params_map .null
+			k_parameter .null
+			p_parameter .null
+			dt_parameter .null
+			ignore_case .null
+			focal_case .null
+			match_on_context_features .false
+			allow_nulls .false
+			has_dependent_features !hasDependentFeatures
+			use_differential_privacy .false
+			filter_fanout_values .false
+			fanout_case_id .null
+			impute_react .false
+			skip_dynamic_deviations .false
+			prepare_cluster_id_contexts .false
+			user_specified_constraints_query (list)
+			custom_extra_filtering_queries (list)
+			constraint_queries .null
+			goal_features_map (assoc)
+			tie_break_random_seed "fixed rand seed"
+			weight_feature ".case_weight"
+			use_case_weights .null
+			valid_weight_feature .null
+			feature_weights .null
+			feature_deviations .null
+			weight_selection .null
+			numerical_precision .null
+			has_details .false
+
+			;local variables, should not be passed in as parameters. Declared here so that the helper methods called below
+			;read and assign to these instead of to same-named variables further down the caller's stack.
+			;details and filtering_queries are intentionally not declared: they belong to the calling react, if any
+			output_raw_influential_cases_only .false
+			existing_case_id .null
+			restore_contexts .false
+			unmodified_context_features .null
+			unmodified_context_values .null
+			;the time-series future-filtering queries added to custom_extra_filtering_queries, tracked separately so that
+			;density-based details (distance contribution, similarity conviction) can exclude them
+			react_time_series_filter_queries (list)
 		)
-		dependent_queries_list
-		user_specified_constraints_query
-		fanout_features_queries
-		(if (size custom_extra_filtering_queries)
-			custom_extra_filtering_queries
-			.null
+
+		;given constraints replace all of the ones built below
+		(if (!= .null constraint_queries)
+			(assign (assoc
+				custom_extra_filtering_queries constraint_queries
+				user_specified_constraints_query (list)
+				ignore_case .null
+				match_on_context_features .false
+				allow_nulls .true
+				has_dependent_features .false
+				filter_fanout_values .false
+				impute_react .true
+			))
 		)
-		(if ignore_case
-			(if focal_case
-				(query_not_in_entity_list (list ignore_case focal_case))
-				(query_not_in_entity_list (list ignore_case))
+
+		(if (= .false use_case_weights)
+			(assign (assoc weight_feature ".none"))
+		)
+
+		(if (= .null data_params_map)
+			(assign (assoc
+				data_params_map
+					(call !GetDataParameters (assoc
+						feature action_feature
+						context_features context_features
+						weight_feature weight_feature
+					))
+			))
+		)
+
+		;resolve use_case_weights, weight_feature and valid_weight_feature from the dataset parameters, unless already resolved
+		(if (= .null valid_weight_feature)
+			(call !UpdateCaseWeightParameters)
+		)
+
+		(if (= .null k_parameter)
+			(assign (assoc k_parameter (get data_params_map "k") ))
+		)
+		(if (= .null p_parameter)
+			(assign (assoc p_parameter (get data_params_map "p") ))
+		)
+		(if (= .null dt_parameter)
+			(assign (assoc dt_parameter (get data_params_map "dt") ))
+		)
+		(if (= .null feature_deviations)
+			(assign (assoc feature_deviations (get data_params_map "featureDeviations") ))
+		)
+		(if (= .null feature_weights)
+			(assign (assoc
+				feature_weights
+					(if (= .null (get data_params_map "featureProbabilitiesMap"))
+						(get data_params_map "featureWeights")
+						(get data_params_map "featureProbabilitiesMap")
+					)
+			))
+		)
+
+		(declare (assoc
+			;the helper methods below expect a list of action features
+			action_features (if action_feature [action_feature] [])
+			goal_features (if (size goal_features_map) (indices goal_features_map))
+			action_feature_is_dependent
+				(and has_dependent_features action_feature (contains_index !dependentFeatureMap action_feature))
+			dependent_features_map .null
+		))
+
+		;bound the dependent continuous contexts in a local copy of the dependent features map, used to build the dependent queries
+		(if action_feature_is_dependent
+			(seq
+				(assign (assoc dependent_features_map (retrieve_from_entity "!dependentFeatureMap") ))
+				(call !ComputeAndCacheMinMaxForDependentContinuousContexts (assoc
+					context_features context_features
+					context_values context_values
+					use_differential_privacy use_differential_privacy
+					data_params_map data_params_map
+					;the bounds are computed in parallel flows, so a fixed seed keeps them deterministic
+					tie_break_random_seed "fixed rand seed"
+				))
 			)
-			.null
 		)
-		(query_nearest_generalized_distance
-			k_parameter
-			context_features
-			context_values
-			(get data_params_map "p")
-			feature_weights
-			!queryFeatureAttributeTypeMap
-			feature_deviations
-			(first action_features) ;used to select the feature weights
-			(get data_params_map "dt")
-			(if valid_weight_feature weight_feature .null)
-			tie_break_random_seed
-			.null ;radius
-			!numericalPrecision
-			(first action_features)
+
+		(declare (assoc
+			not_null_features_queries
+				;if context features must not be null, we want only find cases that have the same set of features that are not null
+				(if match_on_context_features
+					(apply
+						(lambda (append))
+						(map
+							(lambda (query_not_equals (get_value (current_value)) .null))
+							(filter
+								(lambda (!= .null (get context_values (current_index))))
+								context_features
+							)
+						)
+					)
+
+					(list)
+				)
+			dependent_queries_list
+				(if action_feature_is_dependent
+					(call !ComputeDependentQueries (assoc
+						action_feature action_feature
+						context_features context_features
+						context_values context_values
+						dependent_features_map dependent_features_map
+					))
+					(list)
+				)
+			;nulls in the action feature are only filtered out if it has any
+			ignore_null_action_feature
+				(if (and action_feature (not allow_nulls))
+					(!= .false (get !featureNullRatiosMap [action_feature "has_nulls"]))
+					.false
+				)
+		))
+
+		;for time-series where the time feature is a context, filter out future cases based on whether the time feature is universal
+		(if (and !tsTimeFeature (not impute_react))
+			(let
+				(assoc context_map (zip context_features context_values) )
+				(if (contains_index context_map !tsTimeFeature)
+					(seq
+						(assign (assoc react_time_series_filter_queries (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
+						(accum (assoc custom_extra_filtering_queries react_time_series_filter_queries ))
+					)
+				)
+			)
 		)
+
+		;use dynamic deviations subtrainee if present, assigns to feature_weights and feature_deviations
+		(if (and (get data_params_map "subtraineeName") (not skip_dynamic_deviations))
+			(call !UseDynamicDeviationsAndWeights (assoc
+				context_features context_features
+				context_values context_values
+				data_params_map data_params_map
+			))
+		)
+
+		;if predicting the cluster id feature, add the case's distance contribution and similarity conviction to the contexts
+		(if (and prepare_cluster_id_contexts (size !clusteringParametersMap))
+			(if (= action_feature (get !clusteringParametersMap "feature"))
+				(call !PreparePredictionClusterId)
+			)
+		)
+
+		(declare (assoc
+			fanout_features_queries
+				(if (and filter_fanout_values action_feature)
+					(call !ConstructFanoutFeaturesQueries (assoc
+						predicting_features action_features
+						case_id (if fanout_case_id fanout_case_id ignore_case)
+						;case_value_map is used if there is no case id
+						case_value_map (zip context_features context_values)
+					))
+				)
+
+			;the canonical reaction query, also re-run by !UpdateLocalInfluencesForGoals with the goal-oriented contexts
+			reaction_query
+				(lambda (compute_on_contained_entities
+					not_null_features_queries
+					;if ignoring null action feature, query for cases where action feature is not null
+					(if ignore_null_action_feature
+						(query_not_equals action_feature .null)
+						.null
+					)
+					dependent_queries_list
+					user_specified_constraints_query
+					fanout_features_queries
+					(if (size custom_extra_filtering_queries)
+						custom_extra_filtering_queries
+						.null
+					)
+					(if ignore_case
+						(if focal_case
+							(query_not_in_entity_list (list ignore_case focal_case))
+							(query_not_in_entity_list (list ignore_case))
+						)
+						.null
+					)
+					(query_nearest_generalized_distance
+						k_parameter
+						context_features
+						context_values
+						p_parameter
+						feature_weights
+						!queryFeatureAttributeTypeMap
+						feature_deviations
+						;selects the feature weights
+						(if (!= .null weight_selection) weight_selection action_feature)
+						dt_parameter
+						(if valid_weight_feature weight_feature .null)
+						tie_break_random_seed
+						.null ;radius
+						(if numerical_precision numerical_precision !numericalPrecision)
+						;output a sorted tuple, with the action feature's values if there is one
+						(if action_feature action_feature .true)
+					)
+				))
+		))
+
+		(declare (assoc local_data_cases_tuple (call reaction_query) ))
+
+		(if goal_features
+			(assign (assoc
+				local_data_cases_tuple
+					(call !UpdateLocalInfluencesForGoals (assoc
+						case_ids (first local_data_cases_tuple)
+						feature_weights feature_weights
+						context_features context_features
+						context_values context_values
+						custom_extra_filtering_queries custom_extra_filtering_queries
+						dt_parameter dt_parameter
+						query_code reaction_query
+					))
+			))
+		)
+
+		;populate filtering_queries of the calling react's details if necessary
+		(if has_details (call !PopulateFilteringQueriesForDetails) )
+
+		local_data_cases_tuple
 	)
 
 	;helper method for React calls that checks marginal, expected value, and residuals caches

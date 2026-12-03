@@ -99,7 +99,6 @@
 
 			feature_is_nominal (contains_index !nominalsMap action_feature)
 			feature_is_edit_distance (contains_index !editDistanceFeatureTypesMap action_feature)
-			feature_is_dependent (contains_index !dependentFeatureMap action_feature)
 			feature_is_non_string_edit_distance .false
 
 			;these will be set in the !InitValueContributions method below
@@ -154,6 +153,32 @@
 			; add 1 to num_features to create probabilities for 0 - num_features
 			enabled_num_features_probability_map (call !ComputeNumEnabledFeaturesProbabilitiesMap (assoc num_features (+ 1 num_features)))
 			all_features_map (zip features)
+
+			;returns the influential cases tuple for predicting action_feature of the case from react_context_features,
+			;using query_feature_weights. Dynamic deviations are applied per case below, so the query skips them
+			query_influential_cases
+				;without contexts there is no local data, so callers fall back to the global distribution
+				(lambda (if (size react_context_features)
+					(call !QueryInfluentialCases (assoc
+						context_features react_context_features
+						context_values (unzip case_values_map react_context_features)
+						action_feature action_feature
+						data_params_map data_params_map
+						k_parameter k_parameter
+						dt_parameter dt_parameter
+						feature_weights query_feature_weights
+						feature_deviations feature_deviations
+						skip_dynamic_deviations .true
+						valid_weight_feature valid_weight_feature
+						weight_feature weight_feature
+						ignore_case (modify case_id)
+						allow_nulls .true
+						filter_fanout_values filter_fanout_values
+						user_specified_constraints_query context_condition_filter_query
+						tie_break_random_seed .null
+					))
+					[[] [] []]
+				))
 		))
 
 
@@ -175,9 +200,6 @@
 							case_values_map (get case_to_values_map (current_value 1))
 							context_features context_features
 							categorical_action_probabilities_map (assoc)
-							time_series_filter_query (list)
-							dependent_queries_list .null
-							fanout_features_queries .null
 						)
 						(declare (assoc case_feature_value (get case_values_map action_feature) ))
 
@@ -215,42 +237,12 @@
 								)
 						))
 
-						(if !tsTimeFeature
-							(let
-								(assoc context_map (keep case_values_map react_context_features) )
-								(if (contains_index context_map !tsTimeFeature)
-									(assign (assoc time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
-								)
-							)
-						)
-
 						;use dynamic deviations subtrainee if present
 						(if (get data_params_map "subtraineeName")
 							(call !UseDynamicDeviationsAndWeights (assoc
 								context_features react_context_features
 								context_values (unzip case_values_map react_context_features)
 								data_params_map data_params_map
-							))
-						)
-
-						(if feature_is_dependent
-							(assign (assoc
-								dependent_queries_list
-									(call !ComputeDependentQueries (assoc
-										context_features react_context_features
-										context_values (unzip case_values_map react_context_features)
-										action_feature action_feature
-									))
-							))
-						)
-
-						(if filter_fanout_values
-							(assign (assoc
-								fanout_features_queries
-									(call !ConstructFanoutFeaturesQueries (assoc
-										predicting_features [action_feature]
-										case_id case_id
-									))
 							))
 						)
 
@@ -264,32 +256,7 @@
 													feature action_feature
 													output_categorical_action_probabilities .true
 													candidate_cases_lists
-														(if (= 0 (size  react_context_features))
-															[[][][]]
-															(compute_on_contained_entities
-																(query_not_in_entity_list [(modify case_id)])
-																(if (size context_condition_filter_query) context_condition_filter_query)
-																dependent_queries_list
-																time_series_filter_query
-																fanout_features_queries
-																(query_nearest_generalized_distance
-																	k_parameter
-																	react_context_features
-																	(unzip case_values_map react_context_features)
-																	p_parameter
-																	feature_weights
-																	!queryFeatureAttributeTypeMap
-																	feature_deviations
-																	.null
-																	dt_parameter
-																	(if valid_weight_feature weight_feature)
-																	.null ;tie_break_random_seed
-																	.null ;radius
-																	!numericalPrecision
-																	action_feature
-																)
-															)
-														)
+														(call query_influential_cases (assoc query_feature_weights feature_weights))
 												))
 											)
 									)
@@ -305,34 +272,7 @@
 													feature action_feature
 													output_categorical_action_probabilities .true
 													candidate_cases_lists
-														(if (= 0 (size  react_context_features))
-															[[][][]]
-
-															(compute_on_contained_entities
-																(query_not_in_entity_list [(modify case_id)])
-																(if (size context_condition_filter_query) context_condition_filter_query)
-																dependent_queries_list
-																fanout_features_queries
-																time_series_filter_query
-																(query_nearest_generalized_distance
-																	k_parameter
-																	react_context_features
-																	(unzip case_values_map react_context_features)
-																	p_parameter
-																	all_feature_weights
-																	!queryFeatureAttributeTypeMap
-																	feature_deviations
-																	;feature weight rebalancing feature
-																	action_feature
-																	dt_parameter
-																	(if valid_weight_feature weight_feature)
-																	.null ;tie_break_random_seed
-																	.null ;radius
-																	!numericalPrecision
-																	action_feature
-																)
-															)
-														)
+														(call query_influential_cases (assoc query_feature_weights all_feature_weights))
 												))
 											)
 									))
@@ -363,32 +303,12 @@
 						(accum (assoc react_context_features value_robust_contributions_features ))
 						(assign (assoc categorical_action_probabilities_map (assoc) ))
 
-						(if !tsTimeFeature
-							(let
-								(assoc context_map (keep case_values_map react_context_features) )
-								(if (contains_index context_map !tsTimeFeature)
-									(assign (assoc time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
-								)
-							)
-						)
-
 						;use dynamic deviations subtrainee if present
 						(if (get data_params_map "subtraineeName")
 							(call !UseDynamicDeviationsAndWeights (assoc
 								context_features react_context_features
 								context_values (unzip case_values_map react_context_features)
 								data_params_map data_params_map
-							))
-						)
-
-						(if feature_is_dependent
-							(assign (assoc
-								dependent_queries_list
-									(call !ComputeDependentQueries (assoc
-										context_features react_context_features
-										context_values (unzip case_values_map react_context_features)
-										action_feature action_feature
-									))
 							))
 						)
 
@@ -402,29 +322,7 @@
 													feature action_feature
 													output_categorical_action_probabilities .true
 													candidate_cases_lists
-														(compute_on_contained_entities
-															(query_not_in_entity_list [(modify case_id)])
-															(if (size context_condition_filter_query) context_condition_filter_query)
-															dependent_queries_list
-															fanout_features_queries
-															time_series_filter_query
-															(query_nearest_generalized_distance
-																k_parameter
-																react_context_features
-																(unzip case_values_map react_context_features)
-																p_parameter
-																feature_weights
-																!queryFeatureAttributeTypeMap
-																feature_deviations
-																.null
-																dt_parameter
-																(if valid_weight_feature weight_feature)
-																.null ;tie_break_random_seed
-																.null ;radius
-																!numericalPrecision
-																action_feature
-															)
-														)
+														(call query_influential_cases (assoc query_feature_weights feature_weights))
 												))
 											)
 									)
@@ -440,30 +338,7 @@
 													feature action_feature
 													output_categorical_action_probabilities .true
 													candidate_cases_lists
-														(compute_on_contained_entities
-															(query_not_in_entity_list [(modify case_id)])
-															(if (size context_condition_filter_query) context_condition_filter_query)
-															dependent_queries_list
-															fanout_features_queries
-															time_series_filter_query
-															(query_nearest_generalized_distance
-																k_parameter
-																react_context_features
-																(unzip case_values_map react_context_features)
-																p_parameter
-																all_feature_weights
-																!queryFeatureAttributeTypeMap
-																feature_deviations
-																;feature weight rebalancing
-																action_feature
-																dt_parameter
-																(if valid_weight_feature weight_feature)
-																.null ;tie_break_random_seed
-																.null ;radius
-																!numericalPrecision
-																action_feature
-															)
-														)
+														(call query_influential_cases (assoc query_feature_weights all_feature_weights))
 												))
 											)
 									))
@@ -1191,7 +1066,6 @@
 
 			action_feature_is_nominal (contains_index !nominalsMap action_feature)
 			action_feature_is_edit_distance (contains_index !editDistanceFeatureTypesMap action_feature)
-			action_feature_is_dependent (contains_index !dependentFeatureMap action_feature)
 
 			ac_feature_is_nominal_map
 				(map
@@ -1201,11 +1075,6 @@
 			ac_feature_is_edit_distance_map
 				(map
 					(lambda (contains_index !editDistanceFeatureTypesMap (current_index)))
-					(zip value_robust_contributions_features)
-				)
-			ac_feature_is_dependent_map
-				(map
-					(lambda (contains_index !dependentFeatureMap (current_index)))
 					(zip value_robust_contributions_features)
 				)
 
@@ -1256,6 +1125,32 @@
 			enabled_num_features_probability_map (call !ComputeNumEnabledFeaturesProbabilitiesMap (assoc num_features num_features))
 			feature_deviations (get data_params_map "featureDeviations")
 
+			;returns the influential cases tuple for predicting predicted_feature of the case from react_context_features.
+			;Dynamic deviations are applied per case below, so the query skips them
+			query_influential_cases
+				;without contexts there is no local data, so callers fall back to the global distribution
+				(lambda (if (size react_context_features)
+					(call !QueryInfluentialCases (assoc
+						context_features react_context_features
+						context_values (unzip case_values_map react_context_features)
+						action_feature predicted_feature
+						data_params_map data_params_map
+						k_parameter k_parameter
+						dt_parameter dt_parameter
+						feature_weights feature_weights
+						feature_deviations feature_deviations
+						skip_dynamic_deviations .true
+						valid_weight_feature valid_weight_feature
+						weight_feature weight_feature
+						ignore_case (modify case_id)
+						allow_nulls .true
+						filter_fanout_values filter_fanout_values
+						user_specified_constraints_query context_condition_filter_query
+						tie_break_random_seed .null
+					))
+					[[] [] []]
+				))
+
 			action_feature_is_non_string_edit_distance (and action_feature_is_edit_distance (!= "string_mixable" (get !editDistanceFeatureTypesMap action_feature)))
 			ac_feature_is_non_string_edit_distance_map (and ac_feature_is_edit_distance (!= "string_mixable" (get !editDistanceFeatureTypesMap value_robust_ac_feature)))
 				(map
@@ -1280,12 +1175,9 @@
 							case_id (current_value 1)
 							;map of feature -> value for all the case values
 							case_values_map (get case_to_values_map (current_value 1))
-							time_series_filter_query (list)
 							feature_weights (get data_params_map "featureWeights")
 							context_features context_features
 							categorical_action_probabilities_map (assoc)
-							dependent_queries_list (list)
-							fanout_features_queries .null
 						)
 
 						(if (= 0 (mod (current_index) progress_update_size))
@@ -1325,42 +1217,12 @@
 							robustly_selected_context_features react_context_features
 						))
 
-						(if !tsTimeFeature
-							(let
-								(assoc context_map (keep case_values_map react_context_features) )
-								(if (contains_index context_map !tsTimeFeature)
-									(assign (assoc time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
-								)
-							)
-						)
-
 						;use dynamic deviations subtrainee if present
 						(if (get data_params_map "subtraineeName")
 							(call !UseDynamicDeviationsAndWeights (assoc
 								context_features react_context_features
 								context_values (unzip case_values_map react_context_features)
 								data_params_map data_params_map
-							))
-						)
-
-						(if action_feature_is_dependent
-							(assign (assoc
-								dependent_queries_list
-									(call !ComputeDependentQueries (assoc
-										context_features react_context_features
-										context_values (unzip case_values_map react_context_features)
-										action_feature action_feature
-									))
-							))
-						)
-
-						(if filter_fanout_values
-							(assign (assoc
-								fanout_features_queries
-									(call !ConstructFanoutFeaturesQueries (assoc
-										predicting_features [action_feature]
-										case_id case_id
-									))
 							))
 						)
 
@@ -1374,33 +1236,7 @@
 									feature_is_non_string_edit_distance action_feature_is_non_string_edit_distance
 									output_categorical_action_probabilities .true
 									candidate_cases_lists
-										(if (= 0 (size react_context_features))
-											[[] [] []]
-											;else
-											(compute_on_contained_entities
-												(query_not_in_entity_list [(modify case_id)])
-												(if (size context_condition_filter_query) context_condition_filter_query)
-												dependent_queries_list
-												fanout_features_queries
-												time_series_filter_query
-												(query_nearest_generalized_distance
-													k_parameter
-													react_context_features
-													(unzip case_values_map react_context_features)
-													p_parameter
-													feature_weights
-													!queryFeatureAttributeTypeMap
-													feature_deviations
-													.null
-													dt_parameter
-													(if valid_weight_feature weight_feature)
-													.null ;tie_break_random_seed
-													.null ;radius
-													!numericalPrecision
-													action_feature
-												)
-											)
-										)
+										(call query_influential_cases (assoc predicted_feature action_feature))
 								))
 						))
 
@@ -1415,30 +1251,7 @@
 									(lambda (let
 										(assoc
 											ac_feature (current_value 1)
-											dependent_queries_list .null
-											ac_feature_fanout_features_queries .null
 											categorical_action_probabilities_map (assoc)
-										)
-
-										(if (get ac_feature_is_dependent_map ac_feature)
-											(assign (assoc
-												dependent_queries_list
-													(call !ComputeDependentQueries (assoc
-														context_features react_context_features
-														context_values (unzip case_values_map react_context_features)
-														action_feature ac_feature
-													))
-											))
-										)
-
-										(if filter_fanout_values
-											(assign (assoc
-												ac_feature_fanout_features_queries
-													(call !ConstructFanoutFeaturesQueries (assoc
-														predicting_features [ac_feature]
-														case_id case_id
-													))
-											))
 										)
 
 										(call !InterpolateAndComputeDiffToCase (assoc
@@ -1448,32 +1261,7 @@
 											feature_is_non_string_edit_distance (get ac_feature_is_non_string_edit_distance_map ac_feature)
 											output_categorical_action_probabilities .true
 											candidate_cases_lists
-												(if (= 0 (size react_context_features))
-													[[][][]]
-													(compute_on_contained_entities
-														(query_not_in_entity_list [(modify case_id)])
-														(if (size context_condition_filter_query) context_condition_filter_query)
-														dependent_queries_list
-														ac_feature_fanout_features_queries
-														time_series_filter_query
-														(query_nearest_generalized_distance
-															k_parameter
-															react_context_features
-															(unzip case_values_map react_context_features)
-															p_parameter
-															feature_weights
-															!queryFeatureAttributeTypeMap
-															feature_deviations
-															.null
-															dt_parameter
-															(if valid_weight_feature weight_feature)
-															.null ;tie_break_random_seed
-															.null ;radius
-															!numericalPrecision
-															ac_feature
-														)
-													)
-												)
+												(call query_influential_cases (assoc predicted_feature ac_feature))
 										))
 									))
 									value_robust_contributions_features
@@ -1486,32 +1274,12 @@
 							categorical_action_probabilities_map (assoc)
 						))
 
-						(if !tsTimeFeature
-							(let
-								(assoc context_map (keep case_values_map react_context_features) )
-								(if (contains_index context_map !tsTimeFeature)
-									(assign (assoc time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
-								)
-							)
-						)
-
 						;use dynamic deviations subtrainee if present
 						(if (get data_params_map "subtraineeName")
 							(call !UseDynamicDeviationsAndWeights (assoc
 								context_features react_context_features
 								context_values (unzip case_values_map react_context_features)
 								data_params_map data_params_map
-							))
-						)
-
-						(if action_feature_is_dependent
-							(assign (assoc
-								dependent_queries_list
-									(call !ComputeDependentQueries (assoc
-										context_features react_context_features
-										context_values (unzip case_values_map react_context_features)
-										action_feature action_feature
-									))
 							))
 						)
 
@@ -1526,29 +1294,7 @@
 									feature_is_non_string_edit_distance action_feature_is_non_string_edit_distance
 
 									candidate_cases_lists
-										(compute_on_contained_entities
-											(query_not_in_entity_list [(modify case_id)])
-											(if (size context_condition_filter_query) context_condition_filter_query)
-											dependent_queries_list
-											fanout_features_queries
-											time_series_filter_query
-											(query_nearest_generalized_distance
-												k_parameter
-												react_context_features
-												(unzip case_values_map react_context_features)
-												p_parameter
-												feature_weights
-												!queryFeatureAttributeTypeMap
-												feature_deviations
-												.null
-												dt_parameter
-												(if valid_weight_feature weight_feature)
-												.null ;tie_break_random_seed
-												.null ;radius
-												!numericalPrecision
-												action_feature
-											)
-										)
+										(call query_influential_cases (assoc predicted_feature action_feature))
 								))
 						))
 
@@ -1557,15 +1303,6 @@
 							react_context_features (append robustly_selected_context_features action_feature)
 							categorical_action_probabilities_map (assoc)
 						))
-
-						(if !tsTimeFeature
-							(let
-								(assoc context_map (keep case_values_map react_context_features) )
-								(if (contains_index context_map !tsTimeFeature)
-									(assign (assoc time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery) ))
-								)
-							)
-						)
 
 						;use dynamic deviations subtrainee if present
 						(if (get data_params_map "subtraineeName")
@@ -1583,30 +1320,7 @@
 									(lambda (let
 										(assoc
 											ac_feature (current_value 1)
-											dependent_queries_list .null
-											ac_feature_fanout_features_queries .null
 											categorical_action_probabilities_map (assoc)
-										)
-
-										(if (get ac_feature_is_dependent_map ac_feature)
-											(assign (assoc
-												dependent_queries_list
-													(call !ComputeDependentQueries (assoc
-														context_features react_context_features
-														context_values (unzip case_values_map react_context_features)
-														action_feature ac_feature
-													))
-											))
-										)
-
-										(if filter_fanout_values
-											(assign (assoc
-												ac_feature_fanout_features_queries
-													(call !ConstructFanoutFeaturesQueries (assoc
-														predicting_features [ac_feature]
-														case_id case_id
-													))
-											))
 										)
 
 										(call !InterpolateAndComputeDiffToCase (assoc
@@ -1616,32 +1330,7 @@
 											feature_is_non_string_edit_distance (get ac_feature_is_non_string_edit_distance_map ac_feature)
 											output_categorical_action_probabilities .true
 											candidate_cases_lists
-												(if (= 0 (size react_context_features))
-													[[][][]]
-													(compute_on_contained_entities
-														(query_not_in_entity_list [(modify case_id)])
-														(if (size context_condition_filter_query) context_condition_filter_query)
-														dependent_queries_list
-														ac_feature_fanout_features_queries
-														time_series_filter_query
-														(query_nearest_generalized_distance
-															k_parameter
-															react_context_features
-															(unzip case_values_map react_context_features)
-															p_parameter
-															feature_weights
-															!queryFeatureAttributeTypeMap
-															feature_deviations
-															.null
-															dt_parameter
-															(if valid_weight_feature weight_feature)
-															.null ;tie_break_random_seed
-															.null ;radius
-															!numericalPrecision
-															ac_feature
-														)
-													)
-												)
+												(call query_influential_cases (assoc predicted_feature ac_feature))
 										))
 									))
 									value_robust_contributions_features

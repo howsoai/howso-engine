@@ -1012,29 +1012,21 @@
 					)
 				)
 			local_cases
-				(contained_entities
-					(if case_id
-						(query_not_in_entity_list [case_id] )
-						[]
-					)
-					filtering_queries
-					(query_nearest_generalized_distance
-						(max k_parameter_value !regionalMinSize)
-						features
-						feature_values
-						(get data_params_map "p")
-						feature_weights
-						!queryFeatureAttributeTypeMap
-						feature_deviations
-						features ;weight_selection
-						(if (= (get data_params_map "dt") "surprisal_to_prob") "surprisal" (get data_params_map "dt") )
-						(if use_case_weights weight_feature .null)
-						;use a fixed random seed to guarantee deterministic behavior for reacts (named "fixed rand seed")
-						"fixed rand seed"
-						.null ;radius
-						!numericalPrecision
-					)
-				)
+				(first (call !QueryInfluentialCases (assoc
+					context_features features
+					context_values feature_values
+					data_params_map data_params_map
+					k_parameter (max k_parameter_value !regionalMinSize)
+					dt_parameter (if (= (get data_params_map "dt") "surprisal_to_prob") "surprisal" (get data_params_map "dt") )
+					feature_weights feature_weights
+					feature_deviations feature_deviations
+					;dynamic deviations are applied above
+					skip_dynamic_deviations .true
+					weight_selection features
+					valid_weight_feature (= .true use_case_weights)
+					weight_feature weight_feature
+					constraint_queries (append (if case_id [(query_not_in_entity_list [case_id])] []) filtering_queries)
+				)))
 		))
 
 		(declare (assoc
@@ -1150,53 +1142,37 @@
 									)
 								categorical_action_probabilities_map {}
 
-								time_series_filter_query
-									(if (and
-											!tsTimeFeature
-											(contains_index context_values_map !tsTimeFeature)
-											;do not filter Future cases if predicting series index or the time feature
-											(not (contains_value [!tsTimeFeature ".series_index"] action_feature))
-										)
-										(call !ComputeTimeSeriesFilterFutureCasesQuery (assoc context_map context_values_map))
-									)
-								fanout_features_queries
-									(if filter_fanout_values
-										(call !ConstructFanoutFeaturesQueries (assoc
-											case_id case_id
-											case_value_map context_values_map
-											predicting_features [action_feature]
-										))
-									)
+								;returns the influential cases tuple for predicting action_feature from the rest of the case, using the
+								;k_parameter, extra_queries and impute_react passed in
+								query_influential_cases
+									(lambda (call !QueryInfluentialCases (assoc
+										context_features (indices context_values_map)
+										context_values (values context_values_map)
+										action_feature action_feature
+										data_params_map data_params_map
+										k_parameter k_parameter
+										feature_weights feature_weights
+										skip_dynamic_deviations .true
+										valid_weight_feature (= .true use_case_weights)
+										weight_feature weight_feature
+										ignore_case case_id
+										filter_fanout_values filter_fanout_values
+										custom_extra_filtering_queries (filter (append filtering_queries extra_queries))
+										impute_react impute_react
+										allow_nulls .true
+										;TODO: these queries have never applied dependent queries
+										has_dependent_features .false
+									)))
 							))
 
 							(declare (assoc
 								candidate_cases_lists
-									(compute_on_contained_entities
-										(if case_id
-											(query_not_in_entity_list [case_id] )
-											[]
-										)
-										filtering_queries
-										fanout_features_queries
-										time_series_filter_query
-										(query_nearest_generalized_distance
-											(get data_params_map "k")
-											(indices context_values_map)
-											(values context_values_map)
-											(get data_params_map "p")
-											feature_weights
-											!queryFeatureAttributeTypeMap
-											(get data_params_map "featureDeviations")
-											action_feature ;weight_selection
-											(get data_params_map "dt")
-											(if use_case_weights weight_feature .null)
-											;use a fixed random seed to guarantee deterministic behavior for reacts (named "fixed rand seed")
-											"fixed rand seed"
-											.null ;radius
-											!numericalPrecision
-											action_feature
-										)
-									)
+									(call query_influential_cases (assoc
+										k_parameter .null
+										extra_queries []
+										;do not filter future cases if predicting series index or the time feature
+										impute_react (contains_value [!tsTimeFeature ".series_index"] action_feature)
+									))
 								case_value (get case_values_map (current_value 1))
 							))
 
@@ -1225,32 +1201,16 @@
 												(let
 													(assoc
 														extra_candidate_case_lists
-															(compute_on_contained_entities
-																(if case_id
-																	(query_not_in_entity_list [case_id] )
-																	[]
-																)
-																filtering_queries
-																fanout_features_queries
-																(query_not_equals action_feature (first (indices caps_map)))
-																(query_nearest_generalized_distance
-																	1 ;just the singular nearest case
-																	(indices context_values_map)
-																	(values context_values_map)
-																	(get data_params_map "p")
-																	feature_weights
-																	!queryFeatureAttributeTypeMap
-																	(get data_params_map "featureDeviations")
-																	action_feature ;weight_selection
-																	(get data_params_map "dt")
-																	(if use_case_weights weight_feature .null)
-																	;use a fixed random seed to guarantee deterministic behavior for reacts (named "fixed rand seed")
-																	"fixed rand seed"
-																	.null ;radius
-																	!numericalPrecision
-																	action_feature
-																)
-															)
+															(call query_influential_cases (assoc
+																;just the singular nearest case
+																k_parameter 1
+																extra_queries
+																	[
+																		(query_not_equals action_feature (first (indices caps_map)))
+																	]
+																;intentionally does not filter future cases for time-series
+																impute_react .true
+															))
 													)
 
 													(normalize (zip
@@ -1408,39 +1368,23 @@
 												(let
 													(assoc
 														extra_candidate_case_lists
-															(compute_on_contained_entities
-																(if case_id
-																	(query_not_in_entity_list [case_id] )
-																	[]
-																)
-																filtering_queries
-																fanout_features_queries
-																(query_not_between
-																	action_feature
-																	(- (first influential_values) (get !cachedFeatureHalfMinGapMap action_feature))
-																	(+ (first influential_values) (get !cachedFeatureHalfMinGapMap action_feature))
-																)
-																(if feature_has_continuous_nulls
-																	(query_not_equals action_feature .null)
-																)
-																(query_nearest_generalized_distance
-																	1 ;just the singular nearest case
-																	(indices context_values_map)
-																	(values context_values_map)
-																	(get data_params_map "p")
-																	feature_weights
-																	!queryFeatureAttributeTypeMap
-																	(get data_params_map "featureDeviations")
-																	action_feature ;weight_selection
-																	(get data_params_map "dt")
-																	(if use_case_weights weight_feature .null)
-																	;use a fixed random seed to guarantee deterministic behavior for reacts (named "fixed rand seed")
-																	"fixed rand seed"
-																	.null ;radius
-																	!numericalPrecision
-																	action_feature
-																)
-															)
+															(call query_influential_cases (assoc
+																;just the singular nearest case
+																k_parameter 1
+																extra_queries
+																	[
+																		(query_not_between
+																			action_feature
+																			(- (first influential_values) (get !cachedFeatureHalfMinGapMap action_feature))
+																			(+ (first influential_values) (get !cachedFeatureHalfMinGapMap action_feature))
+																		)
+																		(if feature_has_continuous_nulls
+																			(query_not_equals action_feature .null)
+																		)
+																	]
+																;intentionally does not filter future cases for time-series
+																impute_react .true
+															))
 													)
 
 													(if (and (= 0 (size (first extra_candidate_case_lists))) (!= .null global_deviation))
