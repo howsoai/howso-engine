@@ -39,6 +39,32 @@
 			case_residuals_lists (list)
 
 			query_all_features (query_exists features)
+
+			;returns an assoc of case id -> influence weight of the local cases of the case for query_context_features.
+			;The time-series filter is built from all of the case's values, and the dependent and fanout queries for all
+			;the features being predicted, so they are built per case and passed in
+			query_local_cases_map
+				(lambda (call !QueryInfluentialCases (assoc
+					context_features query_context_features
+					context_values (unzip case_values_map query_context_features)
+					data_params_map data_params_map
+					k_parameter k_parameter
+					p_parameter p_parameter
+					dt_parameter dt_parameter
+					feature_weights query_feature_weights
+					feature_deviations (get data_params_map "featureDeviations")
+					skip_dynamic_deviations .true
+					valid_weight_feature valid_weight_feature
+					weight_feature weight_feature
+					ignore_case case_id
+					focal_case focal_case
+					user_specified_constraints_query context_condition_filter_query
+					custom_extra_filtering_queries
+						(append time_series_filter_query (or dependent_queries_list []) (or fanout_features_queries []))
+					skip_time_series_filter .true
+					tie_break_random_seed .null
+					output_map .true
+				)))
 		))
 
 		(if (and estimating_residual_lower_bound (size custom_mda_map))
@@ -116,34 +142,10 @@
 
 								(assign (assoc
 									local_cases_map
-										(compute_on_contained_entities
-											(if focal_case
-												(query_not_in_entity_list (list case_id focal_case))
-												(query_not_in_entity_list (list case_id))
-											)
-											time_series_filter_query
-											dependent_queries_list
-											fanout_features_queries
-											(if (size context_condition_filter_query)
-												context_condition_filter_query
-												(list)
-											)
-											(query_nearest_generalized_distance
-												k_parameter
-												context_features
-												(unzip case_values_map context_features)
-												p_parameter
-												(get data_params_map "featureWeights")
-												!queryFeatureAttributeTypeMap
-												(get data_params_map "featureDeviations")
-												.null
-												dt_parameter
-												(if valid_weight_feature weight_feature .null)
-												.null ;tie_break_random_seed
-												.null ;radius
-												!numericalPrecision
-											)
-										)
+										(call query_local_cases_map (assoc
+											query_context_features context_features
+											query_feature_weights (get data_params_map "featureWeights")
+										))
 								))
 
 								(declare (assoc local_case_ids (indices local_cases_map)))
@@ -275,34 +277,10 @@
 													))
 												)
 
-												(compute_on_contained_entities
-													(if focal_case
-														(query_not_in_entity_list (list case_id focal_case))
-														(query_not_in_entity_list (list case_id))
-													)
-													time_series_filter_query
-													dependent_queries_list
-													fanout_features_queries
-													(if (size context_condition_filter_query)
-														context_condition_filter_query
-														(list)
-													)
-													(query_nearest_generalized_distance
-														k_parameter
-														query_context_features
-														(unzip case_values_map query_context_features)
-														p_parameter
-														feature_weights
-														!queryFeatureAttributeTypeMap
-														(get data_params_map "featureDeviations")
-														.null
-														dt_parameter
-														(if valid_weight_feature weight_feature .null)
-														.null ;tie_break_random_seed
-														.null ;radius
-														!numericalPrecision
-													)
-												)
+												(call query_local_cases_map (assoc
+													query_context_features query_context_features
+													query_feature_weights feature_weights
+												))
 											)
 									))
 
@@ -1622,56 +1600,41 @@
 			)
 	))
 
-	;query_macro for !AccumulateMissingInformation
+	;query for !AccumulateMissingInformation, returns the influential cases tuple for predicting feature from query_context_features
 	;requires the typical gamut of variables used in residuals flows
 	;specifically needs:
-	;  query_context_features
-	;expects to have (but may be overwritten):
-	;  case_values_map
+	;  query_context_features, feature_weights
+	;expects to have:
+	;  case_id, case_values_map
 	;  feature (feature being predicted)
 	;  time_series_filter_query
 	;  context_condition_filter_query
-	;  k_parameter, p_parameter, feature_weights, dt_parameter, feature_deviations, weight_feature
+	;  k_parameter, dt_parameter, feature_deviations, weight_feature, valid_weight_feature
 	!MissingInformationQuery
-	(compute_on_contained_entities
-		(if focal_case
-			(query_not_in_entity_list (list case_id focal_case))
-			(query_not_in_entity_list (list case_id))
-		)
-		time_series_filter_query
-		(if feature_is_dependent
-			(call !ComputeDependentQueries (assoc
-				context_features query_context_features
-				context_values (unzip case_values_map query_context_features)
-				action_feature feature
-			))
-		)
-		(if filter_fanout_values
-			(call !ConstructFanoutFeaturesQueries (assoc
-				predicting_features [feature]
-				case_id case_id
-			))
-		)
-		(if (size context_condition_filter_query)
-			context_condition_filter_query
-			(list)
-		)
-		(query_nearest_generalized_distance
-			k_parameter
-			query_context_features
-			(unzip case_values_map query_context_features)
-			p_parameter
-			feature_weights
-			!queryFeatureAttributeTypeMap
-			feature_deviations
-			feature
-			dt_parameter
-			(if valid_weight_feature weight_feature .null)
-			.null ;tie_break_random_seed
-			.null ;radius
-			!numericalPrecision
-			feature
-		)
-	)
+	(call !QueryInfluentialCases (assoc
+		context_features query_context_features
+		context_values (unzip case_values_map query_context_features)
+		action_feature feature
+		data_params_map data_params_map
+		k_parameter k_parameter
+		dt_parameter dt_parameter
+		feature_weights feature_weights
+		feature_deviations feature_deviations
+		skip_dynamic_deviations .true
+		valid_weight_feature valid_weight_feature
+		weight_feature weight_feature
+		ignore_case case_id
+		focal_case focal_case
+		allow_nulls .true
+		filter_fanout_values filter_fanout_values
+		user_specified_constraints_query context_condition_filter_query
+		;the time-series filter is built from all of the case's values rather than only the contexts, so it is passed in
+		;and the method's own filter is skipped
+		custom_extra_filtering_queries time_series_filter_query
+		skip_time_series_filter .true
+		;TODO 26384: Test dependent queries on this metric.
+		has_dependent_features !hasDependentFeatures
+		tie_break_random_seed .null
+	))
 
 }
