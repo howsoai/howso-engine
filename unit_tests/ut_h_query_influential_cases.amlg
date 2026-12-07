@@ -1,0 +1,403 @@
+;Tests !QueryInfluentialCases: the shape of its output, its optional parameters, and that each query constraint excludes the
+;cases it should. Where a constraint is tested, the same query without the constraint is checked to include those cases.
+(seq
+	(assign_to_entities (load "unit_test.amlg"))
+	(call (load "unit_test_howso.amlg") (assoc name "ut_h_query_influential_cases.amlg"))
+
+	(declare (assoc
+		;injects test-only labels into the howso entity so that private methods can be called
+		inject_test_labels
+			(lambda (assign_to_entities "howso" (assoc
+				"test_query"
+					(lambda (call !QueryInfluentialCases
+						(append
+							(remove params "constraints")
+							(if (get params "constraints")
+								{user_specified_constraints_query (call !GetQueryByCondition (assoc condition (get params "constraints")))}
+								{}
+							)
+						)
+					))
+				"test_case_values"
+					(lambda (retrieve_from_entity
+						(first (contained_entities
+							(query_equals "ID" series_id)
+							(query_equals ".series_index" series_index)
+						))
+						features
+					))
+			)))
+
+		;returns the query's output tuple for params
+		query (lambda (call_entity "howso" "test_query" (assoc params params)))
+
+		;returns the list of values of feature for the case ids
+		case_values (lambda (map (lambda (retrieve_from_entity ["howso" (current_value 1)] feature)) case_ids))
+	))
+
+	;synthetic dataset: continuous x and y, nominal c, and continuous target t that has some nulls and is fanned out on c
+	(declare (assoc
+		features ["x" "y" "c" "t"]
+		data
+			(range
+				(lambda (let
+					(assoc
+						i (current_index 1)
+						x (mod (current_index 1) 10)
+						y (mod (* 7 (current_index 1)) 13)
+						c (get ["a" "b" "c"] (mod (current_index 1) 3))
+					)
+					[
+						x
+						y
+						c
+						(if (= 0 (mod i 9))
+							.null
+							(+ (* 2 x) y (if (= c "a") 5 0))
+						)
+					]
+				))
+				0 79 1
+			)
+	))
+
+	(call_entity "howso" "set_feature_attributes" (assoc
+		feature_attributes
+			{
+				"x" {"type" "continuous"}
+				"y" {"type" "continuous"}
+				"c" {"type" "nominal"}
+				;cases with the same c value are treated as fanned out from the same case
+				"t" {"type" "continuous" "fanout_on" ["c"]}
+			}
+	))
+	(call_entity "howso" "train" (assoc cases data features features session "s1"))
+	(call_entity "howso" "analyze" (assoc context_features features k_values [5] p_values [1]))
+	(call inject_test_labels)
+
+	(declare (assoc
+		xyc_params {context_features ["x" "y" "c"] context_values [3 4 "a"] action_feature "t"}
+		result .null
+	))
+
+	(assign (assoc result (call query (assoc params xyc_params)) ))
+	(print "tuple of case ids, influence weights and action values: ")
+	(call assert_same (assoc exp [5 5 5] obs (map (lambda (size (current_value))) result) ))
+	(print "action values are the cases' values: ")
+	(call assert_same (assoc exp (call case_values (assoc case_ids (first result) feature "t")) obs (last result) ))
+	(print "weights are positive and in descending order: ")
+	(call assert_same (assoc exp (sort (lambda (- (current_value 1) (current_value))) (get result 1)) obs (get result 1) ))
+	(call assert_true (assoc obs (> (last (get result 1)) 0) ))
+	(print "output_map gives the same cases and weights as an assoc: ")
+	(call assert_same (assoc
+		exp (zip (first result) (get result 1))
+		obs (call query (assoc params (append xyc_params {output_map .true})))
+	))
+
+	(print "nominal action: ")
+	(call assert_same (assoc
+		exp 3
+		obs (size (call query (assoc params {context_features ["x" "y" "t"] context_values [3 4 15] action_feature "c"})))
+	))
+
+	(declare (assoc
+		surprisals_result (call query (assoc params (append xyc_params {dt_parameter "surprisal"}) ))
+		distances_result (call query (assoc params (append xyc_params {dt_parameter 1}) ))
+	))
+	;the default dt of surprisal_to_prob ranks cases by surprisal, so the same cases are selected
+	(print "dt_parameter surprisal queries surprisals for the same cases, in ascending order: ")
+	(call assert_same (assoc exp (sort (first result)) obs (sort (first surprisals_result)) ))
+	(call assert_same (assoc exp (sort (get surprisals_result 1)) obs (get surprisals_result 1) ))
+	;dt 1 is a generalized distance rather than surprisal, so the furthest cases selected may differ
+	(print "dt_parameter 1 queries distances, in ascending order: ")
+	(call assert_same (assoc exp (sort (get distances_result 1)) obs (get distances_result 1) ))
+	(call assert_true (assoc obs (>= (first (get distances_result 1)) 0) ))
+
+	(print "no action feature outputs case ids and weights: ")
+	(call assert_same (assoc
+		exp [5 5]
+		obs
+			(map
+				(lambda (size (current_value)))
+				(call query (assoc params {context_features ["x" "y" "c"] context_values [3 4 "a"]}))
+			)
+	))
+
+	(print "k_parameter override: ")
+	(call assert_same (assoc exp 12 obs (size (first (call query (assoc params (append xyc_params {k_parameter 12})))))))
+
+	;callers that need a fallback without contexts check for contexts themselves
+	(declare (assoc
+		no_context_result (call query (assoc params {context_features [] context_values [] action_feature "t"}))
+	))
+	(print "no contexts outputs k equally weighted cases: ")
+	(call assert_same (assoc
+		exp [5 5 5]
+		obs (map (lambda (size (current_value))) no_context_result)
+	))
+	(call assert_true (assoc obs (apply "=" (get no_context_result 1)) ))
+	(call assert_same (assoc
+		exp [5 5]
+		obs (map (lambda (size (current_value))) (call query (assoc params {context_features [] context_values []})))
+	))
+
+	(call exit_if_failures (assoc msg "Output and parameters"))
+
+	(declare (assoc
+		;contexts that exactly match a case whose t is null
+		null_params
+			{
+				context_features ["x" "y" "c"]
+				context_values
+					(retrieve_from_entity
+						["howso" (first (contained_entities "howso" (query_equals "t" .null)))]
+						["x" "y" "c"]
+					)
+				action_feature "t"
+			}
+	))
+	(print "null action values are filtered out: ")
+	(call assert_false (assoc obs (contains_value (last (call query (assoc params null_params))) .null) ))
+	(print "unless nulls are allowed: ")
+	(call assert_true (assoc
+		obs (contains_value (last (call query (assoc params (append null_params {allow_nulls .true})))) .null)
+	))
+
+	(print "ignore_case and focal_case are not influential: ")
+	(declare (assoc ignored_cases (trunc (first (call query (assoc params xyc_params))) 2) ))
+	(assign (assoc
+		result
+			(call query (assoc
+				params (append xyc_params {ignore_case (first ignored_cases) focal_case (last ignored_cases)})
+			))
+	))
+	(call assert_same (assoc exp [] obs (filter (lambda (contains_value ignored_cases (current_value))) (first result)) ))
+
+	(print "match_on_context_features: ")
+	(call assert_same (assoc
+		exp 5
+		obs
+			(size (first (call query (assoc
+				params {context_features ["x" "y" "c"] context_values [3 .null "a"] action_feature "t" match_on_context_features .true}
+			))))
+	))
+
+	(print "goal features re-weight the local cases: ")
+	(declare (assoc
+		local_cases (first (call query (assoc params {context_features ["x" "y"] context_values [3 4] action_feature "t"}))) )
+	)
+	(assign (assoc
+		result
+			(call query (assoc
+				params {context_features ["x" "y"] context_values [3 4] action_feature "t" goal_features_map {"c" {"value" "b"}}}
+			))
+	))
+	(call assert_same (assoc exp [] obs (filter (lambda (not (contains_value local_cases (current_value)))) (first result)) ))
+
+	(print "user-specified constraints: ")
+	(assign (assoc
+		result
+			(call query (assoc params {context_features ["x" "y"] context_values [3 4] action_feature "t" constraints {"c" "b"}}))
+	))
+	(call assert_same (assoc exp ["b"] obs (values (call case_values (assoc case_ids (first result) feature "c")) .true) ))
+
+	;[3 8 "a"] exactly matches a case with c "a"
+	(print "without filtering fanout values, fanned out cases are influential: ")
+	(call assert_true (assoc
+		obs
+			(contains_value
+				(call case_values (assoc
+					case_ids (first (call query (assoc params {context_features ["x" "y" "c"] context_values [3 8 "a"] action_feature "t"})))
+					feature "c"
+				))
+				"a"
+			)
+	))
+	(print "filtering fanout values excludes them: ")
+	(call assert_false (assoc
+		obs
+			(contains_value
+				(call case_values (assoc
+					case_ids
+						(first (call query (assoc
+							params {context_features ["x" "y" "c"] context_values [3 8 "a"] action_feature "t" filter_fanout_values .true}
+						)))
+					feature "c"
+				))
+				"a"
+			)
+	))
+
+	(print "constraint_queries replace the constraints that would be built: ")
+	(call assert_true (assoc
+		obs (contains_value (last (call query (assoc params (append null_params {constraint_queries []})))) .null)
+	))
+	(print "constraint_queries are applied: ")
+	(assign (assoc
+		result
+			(call query (assoc
+				params {context_features ["x" "y"] context_values [3 4] action_feature "t" constraint_queries [(query_equals "c" "b")]}
+			))
+	))
+	(call assert_same (assoc exp ["b"] obs (values (call case_values (assoc case_ids (first result) feature "c")) .true) ))
+
+	(print "weight_selection of the action feature is the default: ")
+	(call assert_same (assoc
+		exp (call query (assoc params xyc_params))
+		obs (call query (assoc params (append xyc_params {weight_selection "t"})))
+	))
+	(print "weight_selection of a list of features: ")
+	(call assert_same (assoc
+		exp 5
+		obs (size (first (call query (assoc params (append xyc_params {weight_selection ["x" "y" "c"]})))))
+	))
+
+	(call exit_if_failures (assoc msg "Constrained influential cases"))
+
+	;dependent features, from ut_h_dependent_features.amlg
+	(destroy_entities "howso")
+	(call (load "unit_test_howso.amlg") (assoc name "ut_h_query_influential_cases.amlg" skip_init .true))
+	(call_entity "howso" "set_feature_attributes" (assoc
+		feature_attributes
+			{
+				"measure_type" {"type" "nominal" "dependent_features" ["units" "measure_value"] "null_is_dependent" .true}
+				"education" {"type" "ordinal" "data_type" "number"}
+				"units" {"type" "nominal" "null_is_dependent" .true}
+				"measure_value" {"type" "continuous" "bounds" {"min" 0 "max" 220} "null_is_dependent" .true}
+			}
+	))
+	(call_entity "howso" "train" (assoc
+		features ["age" "balance" "education" "measure_type" "units" "measure_value"]
+		cases
+			[
+				[30 40 3 "heartrate" "bpm" 56]
+				[30 40 3 "bmi" "ratio" 15]
+				[30 0 3 "creatine" "mg/dL" 1.1]
+				[50 -20 4 "heartrate" "bpm" 65]
+				[50 -20 4 "bmi" "ratio" 22]
+				[50 20 4 "xray" "mSv" 0.1]
+				[50 -20 4 "creatine" "mg/dL" 0.85]
+				[22 300 3 "heartrate" "bpm" 50]
+				[22 150 3 "bmi" "ratio" 10]
+				[22 50 3 "creatine" "mg/dL" 1.4]
+				[22 0 2 "heartrate" "bpm" 70]
+				[22 30 2 "bmi" "ratio" 30]
+				[22 0 2 "creatine" "mg/dL" 0.6]
+				[19 -80 1 "heartrate" "bpm" 58]
+				[19 -40 1 "bmi" "ratio" 18]
+				[19 0 1 "creatine" "mg/dL" 1]
+				[65 400 2 "heartrate" "bpm" 80]
+				[65 400 2 "bmi" "ratio" 24]
+				[65 400 2 "creatine" "mg/dL" 0.85]
+				[42 0 2 "heartrate" "bpm" 65]
+				[42 0 2 "bmi" "ratio" 24]
+				[42 80 2 "xray" "mSv" 0.005]
+			]
+		session "s1"
+	))
+	(call_entity "howso" "analyze" (assoc
+		context_features ["age" "balance" "education" "measure_type" "units" "measure_value"]
+		k_values [5]
+		p_values [1]
+	))
+	(call inject_test_labels)
+
+	(declare (assoc
+		dependent_params
+			{
+				context_features ["age" "balance" "measure_type" "units"]
+				context_values [30 40 "heartrate" "bpm"]
+				action_feature "measure_value"
+				;more than the 7 heartrate cases, so cases of other measure types are only excluded by the dependent queries
+				k_parameter 10
+			}
+	))
+	(print "influential cases all have the dependent context values: ")
+	(call assert_same (assoc
+		exp ["heartrate"]
+		obs (values (call case_values (assoc case_ids (first (call query (assoc params dependent_params))) feature "measure_type")) .true)
+	))
+	(print "unless dependent features are not used: ")
+	(call assert_true (assoc
+		obs
+			(< 1 (size (values
+				(call case_values (assoc
+					case_ids (first (call query (assoc params (append dependent_params {has_dependent_features .false}))))
+					feature "measure_type"
+				))
+				.true
+			)))
+	))
+
+	(print "nominal action dependent on a continuous context: ")
+	(call assert_same (assoc
+		exp 5
+		obs
+			(size (first (call query (assoc
+				params {context_features ["age" "balance" "measure_value"] context_values [30 40 60] action_feature "measure_type"}
+			))))
+	))
+
+	(call exit_if_failures (assoc msg "Dependent feature influential cases"))
+
+	;time series: the first three series of example_timeseries
+	(destroy_entities "howso")
+	(call (load "unit_test_howso.amlg") (assoc name "ut_h_query_influential_cases.amlg" skip_init .true))
+	(declare (assoc ts_dataset (trunc (load "unit_test_data/example_timeseries.csv") 349) ))
+	(call_entity "howso" "set_feature_attributes" (assoc feature_attributes (load "unit_test_data/example_timeseries.features.json") ))
+	(call_entity "howso" "train" (assoc features (first ts_dataset) cases (tail ts_dataset) session "s1"))
+	(call_entity "howso" "analyze" (assoc context_features ["ID" "f1" "f2" "f3" "date"] k_values [5] p_values [1]))
+	(call inject_test_labels)
+
+	(declare (assoc
+		;a case in the middle of the second series, so there are both past and future cases in the series
+		ts_params
+			{
+				context_features ["ID" "date" "f2" "f3"]
+				context_values
+					(call_entity "howso" "test_case_values" (assoc
+						series_id 50093
+						series_index 60
+						features ["ID" "date" "f2" "f3"]
+					))
+				action_feature "f1"
+				k_parameter 20
+			}
+		;whether any of the case ids are in the future of the series
+		has_future_cases
+			(lambda (contains_value
+				(map
+					(lambda (and
+						(= 50093 (retrieve_from_entity ["howso" (current_value 1)] "ID"))
+						(> (retrieve_from_entity ["howso" (current_value 1)] "date") (get ts_params ["context_values" 1]))
+					))
+					case_ids
+				)
+				.true
+			))
+	))
+
+	(print "no influential cases from the future of the series: ")
+	(call assert_false (assoc obs (call has_future_cases (assoc case_ids (first (call query (assoc params ts_params))))) ))
+	(print "unless skipping the time-series filter: ")
+	(call assert_true (assoc
+		obs (call has_future_cases (assoc case_ids (first (call query (assoc params (append ts_params {skip_time_series_filter .true}))))))
+	))
+
+	(print "leaving out the series with custom_extra_filtering_queries: ")
+	(call assert_false (assoc
+		obs
+			(contains_value
+				(call case_values (assoc
+					case_ids
+						(first (call query (assoc
+							params (append ts_params {custom_extra_filtering_queries [(query_not_equals "ID" 50093)]})
+						)))
+					feature "ID"
+				))
+				50093
+			)
+	))
+
+	(call exit_if_failures (assoc msg "Time series influential cases"))
+)
