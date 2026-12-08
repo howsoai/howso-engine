@@ -292,6 +292,8 @@
 			new_row []
 			;flag set to true when series is done generating
 			done .false
+			;probability that the series has not yet ended, used to end discriminative series at their median length
+			series_survival_prob 1
 			;assoc of of all features -> feature values for the current series case
 			current_case_map .null
 			;all features that are used as contexts
@@ -1880,6 +1882,7 @@
 														num_generated_rows num_existing_series_rows
 														first_generated_row .true
 														series_failed .true
+														series_survival_prob 1
 														current_case_map (assoc)
 														;reset case detail values
 														case_detail_values_map (call !CreateCaseDetailValuesMapFromDetails (assoc details requested_details))
@@ -1891,6 +1894,7 @@
 														num_generated_rows 0
 														first_generated_row .true
 														series_failed .true
+														series_survival_prob 1
 														current_case_map (assoc)
 														;reset case detail values
 														case_detail_values_map (call !CreateCaseDetailValuesMapFromDetails (assoc details requested_details))
@@ -2084,7 +2088,8 @@
 
 			))
 			;to determine if the series should end, get the influence probability masses for each value of .reverse_series_index
-			;among the influential cases. If a .reverse_series_index of zero has over half of the influence mass, then terminate the series.
+			;among the influential cases. The mass on a .reverse_series_index of zero is the per-step probability (hazard) that the
+			;series ends here.
 			;(This nominal-ish flow is to help make the termination condition more sensitive. Continuous interpolation may struggle to return
 			;a value of zero since all values are zero or greater.)
 			(declare (assoc
@@ -2094,9 +2099,21 @@
 						(map (lambda (get (current_value) rev_series_index)) (get rev_index_reaction ["influential_cases" "values"]))
 						(map (lambda (get (current_value) iw_index)) (get rev_index_reaction ["influential_cases" "values"]))
 					)
+				end_mass (or (get rev_index_value_influence_masses 0) 0)
 			))
-			(if (and (contains_index rev_index_value_influence_masses 0) (>= (get rev_index_value_influence_masses 0) 0.5))
-				(assign (assoc done .true ))
+			(if desired_conviction
+				;generative: end the series with probability end_mass
+				(if (< (rand) end_mass)
+					(assign (assoc done .true ))
+				)
+
+				;discriminative: end once the accumulated survival probability drops below one half, i.e., at the median length
+				(seq
+					(assign (assoc series_survival_prob (* series_survival_prob (- 1 end_mass)) ))
+					(if (< series_survival_prob 0.5)
+						(assign (assoc done .true ))
+					)
+				)
 			)
 		)
 	)
