@@ -1993,4 +1993,180 @@
 	!FriendlyPath
 	(filter !traineeContainer path .false)
 
+
+	!LeafNodeQueryInfluentialCases
+	(call !QueryInfluentialCases (assoc
+		data_params_map data_params_map
+		context_features context_features
+		context_values context_values
+		ignore_case ignore_case
+		focal_case focal_case
+		match_on_context_features match_on_context_features
+		allow_nulls allow_nulls
+		has_dependent_features has_dependent_features
+		use_differential_privacy use_differential_privacy
+		filter_fanout_values filter_fanout_values
+		skip_time_series_filter skip_time_series_filter
+		prepare_cluster_id_contexts prepare_cluster_id_contexts
+		user_specified_constraints_query user_specified_constraints_query
+		custom_extra_filtering_queries custom_extra_filtering_queries
+		goal_features_map goal_features_map
+		tie_break_random_seed tie_break_random_seed
+		weight_feature weight_feature
+		;do not use case weights for local data reacts since all accumulated relevant cases from hierarchy should be weighted evenly
+		use_case_weights .false
+		has_details .false
+		output_map .true
+		has_hierarchy .false
+	))
+
+	hierarchy_query_influential_cases
+	(seq
+		; (if (= .null data_params_map)
+		; 	(assign (assoc
+		; 		data_params_map
+		; 			(call !GetDataParameters (assoc
+		; 				feature (first action_features)
+		; 				context_features context_features
+		; 				weight_feature weight_feature
+		; 			))
+		; 	))
+		; )
+
+		;if this is a leaf node in the hierarchy, just return results of a basic !QueryInfluentialCases
+		(if (= 0 (size !autoHierarchyIds))
+			(conclude
+				@(target .true "!LeafNodeQueryInfluentialCases")
+			)
+		)
+
+		(declare (assoc
+			cluster_cap_tuple
+				(call !QueryInfluentialCases (assoc
+					context_features context_features
+					context_values context_values
+					action_feature ".cluster_id"
+					data_params_map data_params_map
+					ignore_case ignore_case
+					focal_case focal_case
+					match_on_context_features match_on_context_features
+					allow_nulls .false
+					has_dependent_features .false
+					use_differential_privacy .false
+					filter_fanout_values .false
+					skip_time_series_filter .false
+					prepare_cluster_id_contexts .false
+					user_specified_constraints_query user_specified_constraints_query
+					custom_extra_filtering_queries custom_extra_filtering_queries
+					goal_features_map goal_features_map
+					tie_break_random_seed tie_break_random_seed
+					weight_feature weight_feature
+					;do use case weights to determine which subtrainees should be queried
+					use_case_weights .true
+					has_details .false
+					has_hierarchy .false
+				))
+
+			relevant_cluster_cases_map
+				(map
+					(lambda (let
+						(assoc subtrainee_id (concat !traineeId "_sub" (current_index 1)) )
+						(call_entity [!traineeContainer subtrainee_id] "hierarchy_query_influential_cases" (assoc
+							;pass in null to ensure each subtrainee uses its own data params
+							data_params_map .null
+							context_features context_features
+							context_values context_values
+							ignore_case ignore_case
+							focal_case focal_case
+							match_on_context_features match_on_context_features
+							allow_nulls allow_nulls
+							has_dependent_features has_dependent_features
+							use_differential_privacy use_differential_privacy
+							filter_fanout_values filter_fanout_values
+							skip_time_series_filter skip_time_series_filter
+							prepare_cluster_id_contexts prepare_cluster_id_contexts
+							user_specified_constraints_query user_specified_constraints_query
+							custom_extra_filtering_queries custom_extra_filtering_queries
+							goal_features_map goal_features_map
+							tie_break_random_seed tie_break_random_seed
+							weight_feature weight_feature
+							use_case_weights use_case_weights
+							has_details has_details
+							output_map .true
+						))
+					))
+
+					;iterate over a map of each categorical action value to its summed weight if it's encountered more than once
+					(zip
+						(lambda (+ (current_value 1) (current_value)))
+						(last cluster_cap_tuple) ;candidate_case_values
+						(get cluster_cap_tuple 1) ;candidate_case_weights
+					)
+				)
+
+			combined_influences_map
+				(append
+					;combine all the subtrainee cases and influences into one assoc where the indices are pair of [subtrainee_id case_id]
+					(apply "append" (values
+						(map
+							(lambda (let
+								(assoc sub_id (concat !traineeId "_sub" (current_index 1)) )
+
+								;change the assoc indices to be a pair such that the assoc is now [subtrainee_id case_id] -> influence weight
+								(zip
+									(map (lambda (append !traineeContainer sub_id (current_value )) ) (indices (current_value)))
+									(values (current_value))
+								)
+							))
+							relevant_cluster_cases_map
+						)
+					))
+
+					;local cases
+					@(target .true "!LeafNodeQueryInfluentialCases")
+				)
+
+			;sort subtrainee cases by their influences
+			sub_cases
+				(sort
+					(lambda
+						;decreasing order
+						(<
+							(get combined_influences_map [(current_value 1)])
+							(get combined_influences_map [(current_value 2)])
+						)
+					)
+					(indices combined_influences_map)
+				)
+		))
+
+
+		;output a map of case id -> weight for only the 20 most relevant cases
+		(if output_map
+			(keep combined_influences_map (trunc sub_cases 20))
+
+			;else output a tuple
+			(let
+				(assoc cases_map (keep combined_influences_map (trunc sub_cases 20)) )
+
+				;only top level call of this method could have action_feature specified,
+				;if so, output tuple of [case_ids, weights, values]
+				(if action_feature
+					[
+						(indices cases_map)
+						(values cases_map)
+						(map (lambda (retrieve_from_entity (current_value) action_feature)) (indices cases_map))
+					]
+
+					;else output pair of coses and weights
+					[
+						(indices cases_map)
+						(values cases_map)
+					]
+				)
+			)
+		)
+	)
+
+
 }
