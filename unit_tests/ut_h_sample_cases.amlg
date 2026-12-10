@@ -1,0 +1,163 @@
+;tests case sampling with and without replacement, with and without case weights
+(seq
+	(assign_to_entities (load "unit_test.amlg"))
+	(call (load "unit_test_howso.amlg") (assoc name "ut_h_sample_cases.amlg"))
+
+	(call_entity "howso" "set_feature_attributes" (assoc
+		feature_attributes
+			(assoc
+				"x" (assoc "type" "continuous")
+				"w" (assoc "type" "continuous")
+				"y" (assoc "type" "continuous")
+			)
+	))
+
+	;x is 0-19, w is 0 for x 0-4, null for x 5-9, and 1 for x 10-18, with x 19 weighted heavily
+	(call_entity "howso" "train" (assoc
+		features (list "x" "w" "y")
+		cases
+			(map
+				(lambda
+					(list
+						(current_value 1)
+						(if
+							(< (current_value 1) 5) 0
+							(< (current_value 1) 10) .null
+							(= (current_value 1) 19) 1000
+							1
+						)
+						(* 2 (current_value 1))
+					)
+				)
+				(range 0 19)
+			)
+		session "unit_test"
+	))
+
+	;explicitly allow access to internal method for this test, outputs the x value of each sampled case
+	(assign_to_entities "howso" (assoc
+		"SampleCasesX"
+			(lambda
+				(map
+					(lambda (retrieve_from_entity (current_value) "x"))
+					(call !SampleCases (assoc
+						num num
+						rand_seed rand_seed
+						case_weight_feature case_weight_feature
+						query_conditions (or query_conditions (list))
+						with_replacement with_replacement
+					))
+				)
+			)
+	))
+
+	(declare (assoc
+		result
+			(call_entity "howso" "SampleCasesX" (assoc num 10 with_replacement .false))
+	))
+	(print "Unweighted without replacement selects the requested number of cases: ")
+	(call assert_same (assoc exp 10 obs (size result)))
+	(print "Unweighted without replacement selects each case at most once: ")
+	(call assert_same (assoc exp 10 obs (size (zip result))))
+
+	(assign (assoc
+		result (call_entity "howso" "SampleCasesX" (assoc num 50 with_replacement .false))
+	))
+	(print "Unweighted without replacement is limited to all cases: ")
+	(call assert_same (assoc exp (range 0 19) obs (sort result)))
+
+	(assign (assoc
+		result (call_entity "howso" "SampleCasesX" (assoc num 50 with_replacement .true))
+	))
+	(print "With replacement selects the requested number of cases: ")
+	(call assert_same (assoc exp 50 obs (size result)))
+
+	(assign (assoc
+		result
+			(call_entity "howso" "SampleCasesX" (assoc
+				num 50
+				with_replacement .false
+				query_conditions (list (query_between "x" 0 9))
+			))
+	))
+	(print "Without replacement respects query conditions: ")
+	(call assert_same (assoc exp (range 0 9) obs (sort result)))
+
+	(assign (assoc
+		result
+			(call_entity "howso" "SampleCasesX" (assoc num 50 case_weight_feature "w" with_replacement .false))
+	))
+	(print "Weighted without replacement selects only cases with positive weights, each once: ")
+	(call assert_same (assoc exp (range 10 19) obs (sort result)))
+
+	(assign (assoc
+		result
+			(call_entity "howso" "SampleCasesX" (assoc num 5 case_weight_feature "w" with_replacement .false))
+	))
+	(print "Weighted without replacement selects the requested number of unique cases: ")
+	(call assert_same (assoc exp 5 obs (size (zip result))))
+	(print "Weighted without replacement selects only cases with positive weights: ")
+	(call assert_true (assoc obs (apply "and" (map (lambda (>= (current_value) 10)) result)) ))
+
+	(assign (assoc
+		result
+			(call_entity "howso" "SampleCasesX" (assoc
+				num 3
+				case_weight_feature "w"
+				with_replacement .false
+				rand_seed "sample_seed"
+			))
+	))
+	(print "Weighted without replacement is reproducible with a random seed: ")
+	(call assert_same (assoc
+		exp result
+		obs
+			(call_entity "howso" "SampleCasesX" (assoc
+				num 3
+				case_weight_feature "w"
+				with_replacement .false
+				rand_seed "sample_seed"
+			))
+	))
+
+	;x 19 has weight 1000 out of a total of 1009, so it should be selected nearly every time
+	(assign (assoc
+		result
+			(map
+				(lambda
+					(first (call_entity "howso" "SampleCasesX" (assoc num 1 case_weight_feature "w" with_replacement .false)))
+				)
+				(range 1 100)
+			)
+	))
+	(print "Weighted without replacement favors heavily weighted cases: ")
+	(call assert_true (assoc obs (> (size (filter (lambda (= 19 (current_value))) result)) 90) ))
+
+	(call exit_if_failures (assoc msg "SampleCases" ))
+
+	(assign (assoc
+		result
+			(call_entity "howso" "react_aggregate" (assoc
+				context_features ["x" "y"]
+				details { feature_full_residuals .true feature_robust_residuals .true }
+				num_samples 100
+				num_robust_residual_samples 100
+				sample_with_replacement .false
+				use_case_weights .false
+			))
+	))
+	(call keep_result_payload)
+	(print "react_aggregate computes full and robust residuals when sampling without replacement: ")
+	(call assert_same (assoc
+		exp ["x" "y"]
+		obs (indices (get result "feature_full_residuals"))
+		unordered .true
+	))
+	(call assert_same (assoc
+		exp ["x" "y"]
+		obs (indices (get result "feature_robust_residuals"))
+		unordered .true
+	))
+
+	(call exit_if_failures (assoc msg unit_test_name ))
+)
