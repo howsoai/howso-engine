@@ -2018,21 +2018,11 @@
 		has_details .false
 		output_map .true
 		has_hierarchy .false
+		leaf_node_query .true
 	))
 
 	hierarchy_query_influential_cases
 	(seq
-		; (if (= .null data_params_map)
-		; 	(assign (assoc
-		; 		data_params_map
-		; 			(call !GetDataParameters (assoc
-		; 				feature (first action_features)
-		; 				context_features context_features
-		; 				weight_feature weight_feature
-		; 			))
-		; 	))
-		; )
-
 		;if this is a leaf node in the hierarchy, just return results of a basic !QueryInfluentialCases
 		(if (= 0 (size !autoHierarchyIds))
 			(conclude
@@ -2138,18 +2128,20 @@
 					)
 					(indices combined_influences_map)
 				)
+			k_parameter (get data_params_map "k")
+			num_relevant @(target .true "!DynamicBandwidthFilter")
 		))
 
 
 		;output a map of case id -> weight for only the 20 most relevant cases
 		(if output_map
-			(keep combined_influences_map (trunc sub_cases 20))
+			(keep combined_influences_map (trunc sub_cases num_relevant))
 
 			;else output a tuple
 			(let
-				(assoc cases_map (keep combined_influences_map (trunc sub_cases 20)) )
+				(assoc cases_map (keep combined_influences_map (trunc sub_cases num_relevant)) )
 
-				;only top level call of this method could have action_feature specified,
+				;only top level call of this method could have action_feature specified
 				;if so, output tuple of [case_ids, weights, values]
 				(if action_feature
 					[
@@ -2165,6 +2157,55 @@
 					]
 				)
 			)
+		)
+	)
+
+	!DynamicBandwidthFilter
+	(let
+		(assoc
+			combined_map (keep combined_influences_map (trunc sub_cases 20))
+			probs (values combined_map)
+
+			marginal_cutoff (if (~ [] k_parameter) (first k_parameter) 0.05)
+			min_k (if (~ [] k_parameter) (get k_parameter 1) k_parameter)
+			num_probs (size probs)
+			total_prob (first probs)
+			first_prob (first probs)
+		)
+
+		(declare (assoc
+			num_relevant
+				(while (< (current_index) num_probs)
+					(if (> (current_index) 0)
+						(let
+							(assoc prob (get probs (current_index 1)) )
+							(accum (assoc total_prob prob ))
+
+							(if (and
+									(> total_prob 1.25)
+									(or
+										;marginal probability is less than marginal cutoff
+										(< (/ prob total_prob) marginal_cutoff)
+										;delta to first prob is >= 20 %, i.e. the difference is large enough to not have to accumulate to reach the marginal cutoff.
+										(>= (/ (- first_prob prob) first_prob) 0.2)
+									)
+									;and it's different from the previous probability
+									;to ensure all equidistant cases are considered
+									(!= prob (get probs (- (current_index) 1) )  )
+								)
+								(conclude (current_index) )
+							)
+						)
+					)
+
+					(+ (current_index) 1)
+				)
+		))
+
+		(if (< num_relevant min_k)
+			min_k
+
+			num_relevant
 		)
 	)
 
