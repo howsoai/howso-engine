@@ -37,7 +37,34 @@
 						local_cases_tuple
 					)
 
-					;else query local cases here
+					has_hierarchy
+					(call !QueryInfluentialCases (assoc
+						context_features context_features
+						context_values context_values
+						p_parameter p_parameter
+						k_parameter (if (~ 0 k_parameter) (min 15 (+ k_parameter 1)) (append k_parameter 1))
+						dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+						feature_weights feature_weights
+						feature_deviations (if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+						tie_break_random_seed (rand)
+						numerical_precision "precise"
+						has_hierarchy .true
+
+						;run the most basic nearest query, so overwrite these to prevent any extra logic besides the query itself
+						has_details .false
+						use_case_weights .null
+						valid_weight_feature .false
+						goal_features_map .null
+						has_dependent_features .false
+						custom_extra_filtering_queries filtering_queries
+						constraint_queries .null
+						match_on_context_features .false
+						skip_dynamic_deviations .true
+						prepare_cluster_id_contexts .false
+						skip_time_series_filter .true
+					))
+
+					;else query local trainee cases
 					(compute_on_contained_entities
 						filtering_queries
 						(query_nearest_generalized_distance
@@ -79,25 +106,19 @@
 						)
 						distance_precision_epsilon
 					)
-					(contained_entities
-						filtering_queries
-						(query_not_in_entity_list (first local_data_cases_tuple))
-						(query_within_generalized_distance
+					(if has_hierarchy
+						(call !LocalWithinDistanceHierarchy (assoc
 							;distance_precision_epsilon for defining whether two values are equal within acceptable precision
-							(+ (* distance_precision_epsilon (last (last local_data_cases_tuple))) (last (last local_data_cases_tuple)) )
-							context_features
-							context_values
-							p_parameter
-							feature_weights
-							!queryFeatureAttributeTypeMap
-							(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
-							.null ;selection features
-							(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-							.null ;weight
-							"fixed rand seed"
-							.null ;radius label
-							"precise"
-						)
+							within_distance (+ (* distance_precision_epsilon (last (last local_data_cases_tuple)) ) (last (last local_data_cases_tuple)) )
+							entity_ids (first local_data_cases_tuple)
+						))
+
+						;else just call the within distance query without any hierarchy overhead
+						(call subtrainee_within_distance_query (assoc
+							;distance_precision_epsilon for defining whether two values are equal within acceptable precision
+							within_distance (+ (* distance_precision_epsilon (last (last local_data_cases_tuple)) ) (last (last local_data_cases_tuple)) )
+							entity_ids (first local_data_cases_tuple)
+						))
 					)
 				)
 		))
@@ -995,42 +1016,40 @@
 				)
 		)
 
-		(apply "append"
-			(map
-				(lambda (let
-					(assoc
-						case_values (retrieve_from_entity (current_value 1) feature_labels)
-						case_id (if (~ [] (current_value 1)) (last (current_value 1)) (current_value 1))
-						dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-					)
-					(map
-						(lambda
-							;run the query on each relevant trainee
-							(first
-								(if (size (current_value))
-									(call_entity (current_value) "subtrainee_closest_case_query" (assoc
-										filtering_queries filtering_queries
-										case_id case_id
-										feature_labels feature_labels
-										case_values case_values
-										weight_feature weight_feature
-										dt_parameter dt_parameter
-										is_subtrainee .true
-									))
+		(apply "append" (map
+			(lambda (let
+				(assoc
+					case_values (retrieve_from_entity (current_value 1) feature_labels)
+					case_id (if (~ [] (current_value 1)) (last (current_value 1)) (current_value 1))
+					dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+				)
+				(map
+					(lambda
+						;run the query on each relevant trainee
+						(first
+							(if (size (current_value))
+								(call_entity (current_value) "subtrainee_closest_case_query" (assoc
+									filtering_queries filtering_queries
+									case_id case_id
+									feature_labels feature_labels
+									case_values case_values
+									weight_feature weight_feature
+									dt_parameter dt_parameter
+									is_subtrainee .true
+								))
 
-									(call subtrainee_closest_case_query (assoc
-										feature_weights feature_weights
-										feature_deviations feature_deviations
-									))
-								)
+								(call subtrainee_closest_case_query (assoc
+									feature_weights feature_weights
+									feature_deviations feature_deviations
+								))
 							)
 						)
-						relevant_trainees
 					)
-				))
-				entity_ids_to_compute
-			)
-		)
+					relevant_trainees
+				)
+			))
+			entity_ids_to_compute
+		))
 	)
 
 	;helper method to find the one closesest case to the specified case_values of case_id
@@ -1083,4 +1102,102 @@
 		)
 	)
 
+	;finds all cases within 'farthest_distance' for all 'entity_ids' among their relevant trainees
+	!LocalWithinDistanceHierarchy
+	(let
+		(assoc
+			;pull all the unique 'relevant' trainees for all the entity_ids_to_compute and query among them all
+			relevant_trainees
+				(values
+					(map (lambda (if (~ [] (current_value)) (trunc (current_value)) [] )) entity_ids)
+					.true
+				)
+			dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+		)
+
+		(apply "append" (map
+			(lambda
+				;run the query on each relevant trainee
+				(if (size (current_value))
+					(call_entity (current_value) "subtrainee_closest_case_query" (assoc
+						filtering_queries filtering_queries
+						ignore_case_ ignore_case
+						context_features context_features
+						context_values context_values
+						weight_feature weight_feature
+						dt_parameter dt_parameter
+						entity_ids entity_ids
+						within_distance within_distance
+						is_subtrainee .true
+					))
+
+					(call subtrainee_within_distance_query (assoc
+						feature_weights feature_weights
+						feature_deviations feature_deviations
+						ignore_case ignore_case
+						entity_ids entity_ids
+						context_features context_features
+						context_values context_values
+					))
+				)
+			)
+			relevant_trainees
+		))
+	)
+
+
+	subtrainee_within_distance_query
+	(declare
+		(assoc
+			feature_weights .null
+			feature_deviations .null
+			p_parameter 1
+			is_subtrainee .false
+		)
+
+		(if is_subtrainee
+			(let
+				(assoc
+					data_params_map
+						(call !GetDataParameters (assoc
+							feature .null
+							context_features context_features
+							weight_feature weight_feature
+						))
+				)
+
+				(assign (assoc
+					feature_weights (call !GetFeatureProbabilitiesWithInactivesAsZero)
+					feature_deviations (get data_params_map "featureDeviations")
+					p_parameter (get data_params_map "p")
+				))
+			)
+		)
+
+		(contained_entities
+			filtering_queries
+			(if ignore_case
+				(query_not_in_entity_list (list ignore_case))
+				.null
+			)
+			;find any cases that are within distance_precision_epsilon of the farthest case in the local space,
+			;ignoring the cases that have alraedy been found
+			(query_not_in_entity_list entity_ids)
+			(query_within_generalized_distance
+				within_distance
+				context_features
+				context_values
+				p_parameter
+				feature_weights
+				!queryFeatureAttributeTypeMap
+				(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+				.null ;selection features
+				dt_parameter
+				.null ;weight
+				(rand)
+				.null ;radius
+				"precise"
+			)
+		)
+	)
 }
