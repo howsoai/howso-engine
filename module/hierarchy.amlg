@@ -1996,6 +1996,9 @@
 
 	!LeafNodeQueryInfluentialCases
 	(call !QueryInfluentialCases (assoc
+		dt_parameter dt_parameter
+		p_parameter p_parameter
+		k_parameter k_parameter
 		data_params_map data_params_map
 		context_features context_features
 		context_values context_values
@@ -2022,7 +2025,31 @@
 	))
 
 	hierarchy_query_influential_cases
-	(seq
+	(let
+		(assoc
+			;if this is the top level trainee, and the dt_parameter is surprisal(distance),
+			;need to invert it so that all queries are using probabilities for the dynamic bandwith selection filter,
+			;and then convert results back to surprisal(distance) at the end for output
+			invert_distance_transform
+				(if
+					(and
+						(= .null !parentId)
+						(or (= dt_parameter 1) (= dt_parameter "surprisal"))
+					)
+					dt_parameter
+				)
+		)
+
+		(if invert_distance_transform
+			(assign (assoc
+				dt_parameter
+					(if (= "surprisal" dt_parameter)
+						"surprisal_to_prob"
+						-1
+					)
+			))
+		)
+
 		;if this is a leaf node in the hierarchy, just return results of a basic !QueryInfluentialCases
 		(if (= 0 (size !autoHierarchyIds))
 			(conclude
@@ -2036,6 +2063,9 @@
 					context_features context_features
 					context_values context_values
 					action_feature ".cluster_id"
+					dt_parameter dt_parameter
+					p_parameter p_parameter
+					k_parameter k_parameter
 					data_params_map data_params_map
 					ignore_case ignore_case
 					focal_case focal_case
@@ -2062,6 +2092,9 @@
 					(lambda (let
 						(assoc subtrainee_id (concat !traineeId "_sub" (current_index 1)) )
 						(call_entity [!traineeContainer subtrainee_id] "hierarchy_query_influential_cases" (assoc
+							dt_parameter dt_parameter
+							p_parameter p_parameter
+							k_parameter k_parameter
 							;pass in null to ensure each subtrainee uses its own data params
 							data_params_map .null
 							context_features context_features
@@ -2128,31 +2161,79 @@
 					)
 					(indices combined_influences_map)
 				)
-			k_parameter (get data_params_map "k")
-			num_relevant @(target .true "!DynamicBandwidthFilter")
+
+			;if k_parameter is as static number, use that
+			num_relevant
+				(if (~ 0 k_parameter)
+					k_parameter
+
+					@(target .true "!DynamicBandwidthFilter")
+				)
 		))
 
 		;output a map of case id -> weight for only the most 'num_relevant' cases
 		(if output_map
-			(keep combined_influences_map (trunc sub_cases num_relevant))
+			(if invert_distance_transform
+				(map
+					(lambda
+						(if (= 1 invert_distance_transform)
+							(/ 1 (current_value))
+							;else convert from probability back to surprisal
+							(- (log (current_value)))
+						)
+					)
+					(keep combined_influences_map (trunc sub_cases num_relevant))
+				)
+
+				;just output the relevant cases in the map
+				(keep combined_influences_map (trunc sub_cases num_relevant))
+			)
 
 			;else output a tuple
 			(let
-				(assoc cases_map (keep combined_influences_map (trunc sub_cases num_relevant)) )
+				(assoc
+					relevant_cases (trunc sub_cases num_relevant)
+				)
 
 				;only top level call of this method could have action_feature specified
 				;if so, output tuple of [case_ids, weights, values]
 				(if action_feature
 					[
-						(indices cases_map)
-						(values cases_map)
-						(map (lambda (retrieve_from_entity (current_value) action_feature)) (indices cases_map))
+						relevant_cases
+						(if invert_distance_transform
+							(map
+								(lambda
+									(if (= 1 invert_distance_transform)
+										(/ (current_value))
+										;else convert from probability back to surprisal
+										(- (log (current_value)))
+									)
+								)
+								(unzip combined_influences_map relevant_cases)
+							)
+
+							(unzip combined_influences_map relevant_cases)
+						)
+						(map (lambda (retrieve_from_entity (current_value) action_feature)) relevant_cases)
 					]
 
 					;else output pair of cases and weights
 					[
-						(indices cases_map)
-						(values cases_map)
+						relevant_cases
+						(if invert_distance_transform
+							(map
+								(lambda
+									(if (= 1 invert_distance_transform)
+										(/ (current_value))
+										;else convert from probability back to surprisal
+										(- (log (current_value)))
+									)
+								)
+								(unzip combined_influences_map relevant_cases)
+							)
+
+							(unzip combined_influences_map relevant_cases)
+						)
 					]
 				)
 			)
@@ -2163,17 +2244,18 @@
 	!DynamicBandwidthFilter
 	(let
 		(assoc
-			combined_map (keep combined_influences_map (trunc sub_cases 20))
+			combined_map (unzip combined_influences_map (trunc sub_cases 20))
 			probs (values combined_map)
-
-			marginal_cutoff (if (~ [] k_parameter) (first k_parameter) 0.05)
-			min_k (if (~ [] k_parameter) (get k_parameter 1) k_parameter)
 			num_probs (size probs)
 			total_prob (first probs)
 			first_prob (first probs)
+			k_parameter (or k_parameter (get data_params_map "k"))
 		)
 
 		(declare (assoc
+			marginal_cutoff (if (~ [] k_parameter) (first k_parameter) 0.05)
+			min_k (if (~ [] k_parameter) (get k_parameter 1) k_parameter)
+
 			num_relevant
 				(while (< (current_index) num_probs)
 					(if (> (current_index) 0)
