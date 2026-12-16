@@ -712,8 +712,8 @@
 			)
 		)
 
-		;if there are time series features where the nulls are only in the lag null-triangle, set their uncertainties to
-		;the MAD and feature residual so that the deltas to these features in these triangle cases aren't extreme (neither too far nor too close)
+		;if there are time series features with nulls in the lag null-triangle, compute default uncertainties for those nulls so that the
+		;deltas to these features in these triangle cases aren't extreme (neither too far nor too close)
 		(if (and compute_null_uncertainties (size ts_feature_lag_amount_map))
 			(assign (assoc
 				null_uncertainties_map
@@ -722,76 +722,73 @@
 							;(current_index) is the feature
 							;(current_value) is a pair of [ ts lag amount, null uncertainty pair], where the uncertainty pair is [null-value, null-null]
 							(if (first (current_value))
-								;if there was a computed null uncertainty, use a weighted average of the computed uncertainty and the MAD/residual
-								(if (last (current_value))
-									(let
-										(assoc
-											;nulls resulting from the explicit nulls in the original data
-											num_natural_nulls
-												(size (contained_entities
-													(query_exists (current_index 1))
-													(query_equals (current_index 1) .null)
-													;time series derived features only consider cases outside the null triangle at the start of a series
-													;e.g., a lag of 2 feature, will only consider nulls from cases with index >= 2
-													(query_greater_or_equal_to ".series_index" (first (current_value 1)) )
-												))
+								(let
+									(assoc
+										feature (current_index 1)
+										computed_null_uncertainty_pair (last (current_value 1))
+										feature_mad (get !expectedValuesMap [weight_feature feature "mean_absolute_deviation"])
+										feature_is_nominal (contains_index !nominalsMap feature)
 
-											computed_null_uncertainty_pair (last (current_value 1))
-											;double value to store the computed residual (undo the halfing done above)
-											expected_uncertainty
-												(or
-													(* 2 (get residuals_map (current_index 1)))
-													(if (contains_index !derivedFeaturesMap (current_index 1))
-														(* 2 (get residuals_map (get !derivedFeaturesMap (current_index 1))))
+										;default uncertainty pair of [null-value, null-null] for nulls at the start of every series
+										triangle_null_uncertainty_pair
+											[
+												;nominal MAD is a probability (Gini impurity) that would make nulls much closer than mismatched values,
+												;use the same maximum uncertainty as regular nominal nulls, see !ComputeNullUncertainties
+												(if feature_is_nominal
+													(- 1 (/ num_training_cases))
+													feature_mad
+												)
+
+												;nominals use the MAD, continuous use the residual if there is one, otherwise the MAD
+												;the + ensures the output is a number since 'or' outputs .false if the MAD is 0
+												(+ (or
+													(if (not feature_is_nominal)
+														;double value to store the computed residual (undo the halfing done above)
+														(* 2 (get residuals_map feature))
 													)
-												)
-										)
-										(declare (assoc
-											;nulls at the start of every series due to lags not having values defined
-											num_triangle_nulls
-												(-
-													(size (contained_entities
-														(query_exists (current_index 1))
-														(query_equals (current_index 1) .null)
-													))
-													num_natural_nulls
-												)
-										))
-
-										(declare (assoc
-											triangle_null_weight (/ num_triangle_nulls (+ num_triangle_nulls num_natural_nulls))
-											natural_null_weight (/ num_natural_nulls (+ num_triangle_nulls num_natural_nulls))
-										))
-
-										;store the uncertainty as a weighted average, reasoning is that the stored uncertainty should more closely
-										;reflect the value of the uncertainties of nulls that are the majority of the dataset
-										[
-											;null-value uncertainty is weighted average of MAD and computed uncertainty
-											(+
-												(* triangle_null_weight (get !expectedValuesMap [weight_feature (current_index 2) "mean_absolute_deviation"]) )
-												(* natural_null_weight (first computed_null_uncertainty_pair))
-											)
-											;null-null uncertainty is weighted average of residual and computed uncertainty
-											(+
-												(* triangle_null_weight expected_uncertainty)
-												(* natural_null_weight (last computed_null_uncertainty_pair))
-											)
-										]
+													feature_mad
+												))
+											]
 									)
 
-									;else set the uncertainties to the feature residual [null-value, null-null]
-									[
-										;null-value is the MAD
-										(get !expectedValuesMap [weight_feature (current_index 2) "mean_absolute_deviation"])
+									;if there was a computed null uncertainty, use a weighted average of the computed and default uncertainties
+									(if computed_null_uncertainty_pair
+										(let
+											(assoc
+												num_nulls
+													(size (contained_entities
+														(query_equals feature .null)
+													))
+												;nulls resulting from the explicit nulls in the original data
+												num_natural_nulls
+													(size (contained_entities
+														(query_equals feature .null)
+														;time series derived features only consider cases outside the null triangle at the start of a series
+														;e.g., a lag of 2 feature, will only consider nulls from cases with index >= 2
+														(query_greater_or_equal_to ".series_index" (get ts_feature_lag_amount_map feature))
+													))
 
-										(+ (or
-											;null-null, double deviation value to store the computed residual (undo the halfing done above)
-											(* 2 (get residuals_map (current_index 1)))
-											;if there is no residual because this is a shared (e.g., lag) feature that didn't have enough significant
-											;non time series 'triangle' nulls, use the same uncertainty for null-null as null-value
-											(get !expectedValuesMap [weight_feature (current_index 2) "mean_absolute_deviation"])
-										))
-									]
+												natural_null_weight (/ num_natural_nulls num_nulls)
+												triangle_null_weight (- 1 natural_null_weight)
+											)
+
+											;store the uncertainty as a weighted average, reasoning is that the stored uncertainty should more closely
+											;reflect the value of the uncertainties of nulls that are the majority of the dataset
+											[
+												(+
+													(* triangle_null_weight (first triangle_null_uncertainty_pair))
+													(* natural_null_weight (first computed_null_uncertainty_pair))
+												)
+												(+
+													(* triangle_null_weight (last triangle_null_uncertainty_pair))
+													(* natural_null_weight (last computed_null_uncertainty_pair))
+												)
+											]
+										)
+
+										;else all the nulls are from the start of every series
+										triangle_null_uncertainty_pair
+									)
 								)
 
 								;else not a time series feature with lags, keep the computed null uncertainties as-is
