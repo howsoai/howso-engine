@@ -34,12 +34,15 @@
 		)
 	)
 
-	;returns list of ids of sampled cases with replacement
+	;returns list of ids of sampled cases
 	;parameters:
-	; num: number of samples to return
+	; num: number of samples to return, defaults to the number of trained cases. When sampling without replacement,
+	;	at most the number of cases available for sampling are returned.
 	; rand_seed: optional random seed
-	; case_weight_feature: optional, if provided will use this feature to do case weighted sampling
+	; case_weight_feature: optional, if provided will use this feature to do case weighted sampling. Cases without a
+	;	positive numeric value for this feature are never sampled.
 	; query_conditions: a set of queries that can limits the available cases for sampling
+	; with_replacement: flag, if true samples with replacement, if false each case is sampled at most once
 	!SampleCases
 	(declare
 		(assoc
@@ -47,20 +50,45 @@
 			rand_seed .null
 			case_weight_feature .null
 			query_conditions (list)
+			with_replacement .true
 		)
-		(if (!= .null num)
+		(if (= .null num)
+			(assign (assoc num (call !GetNumTrainingCases) ))
+		)
+
+		(if with_replacement
 			(contained_entities
 				(query_exists !internalLabelSession)
 				query_conditions
-				(query_sample num case_weight_feature
-					(if (!= .null rand_seed) rand_seed (rand)))
+				(query_sample num case_weight_feature (if (!= .null rand_seed) rand_seed (rand)))
 			)
 
-			;else return samples with replacement on all cases
-			(contained_entities
-				(query_exists !internalLabelSession)
-				query_conditions
-				(query_sample (call !GetNumTrainingCases) case_weight_feature (rand))
+			(= .null case_weight_feature)
+			(call !AllCases (assoc
+				num num
+				rand_seed (if (!= .null rand_seed) rand_seed (rand))
+				query_conditions query_conditions
+			))
+
+			;weighted sampling without replacement (Efraimidis-Spirakis): each case with a positive weight w is keyed by -ln(u)/w
+			;for a uniform random u, and the num cases with the smallest keys are the sample
+			(seq
+				(if (!= .null rand_seed)
+					(set_rand_seed rand_seed)
+				)
+				(indices (sort
+					.true
+					(map
+						(lambda (/ (- (log (rand))) (first (current_value))))
+						(compute_on_contained_entities
+							(query_exists !internalLabelSession)
+							query_conditions
+							(query_not_equals case_weight_feature .null)
+							(query_exists case_weight_feature)
+						)
+					)
+					num
+				))
 			)
 		)
 	)
