@@ -41,9 +41,8 @@
 	;   			case weights will be used if the trainee has them.
 	; has_dependent_features: flag, defaults to !hasDependentFeatures, when false forces react with no dependencies
 	;
-	; filtering_queries: for details, caching filtering queries and the local candidate cases map
-	;	 			the list of white and black-list queries to filter down the whole dataset prior to running query_nearest;
-	;		 		such as query_not_in_entity_list on ignore_case when it's specifies
+	; filtering_queries: list of white and black-list queries to filter down the whole dataset prior to running query_nearest, applied
+	;				to the reactions of all action features. Must be a list, even for a single query.
 	; use_enabled_hierarchy: flag, defaults to true. When true will automatically use hierarchy to make predictions.
 	;				When false will only use data in this trainee to make predictions.
 	;
@@ -85,7 +84,9 @@
 			;local variables, should not be passed in as a parameter
 			valid_weight_feature .false
 			existing_case_id .null
-			;subset of filtering_queries that filter out time-series future cases, populated for details
+			;all of the queries that filtered the local data of the first reaction, populated for details
+			details_filtering_queries .null
+			;subset of details_filtering_queries that filter out time-series future cases, populated for details
 			details_time_series_filter_queries (list)
 		)
 
@@ -333,13 +334,8 @@
 		))
 
 		;if reaction_action_values is already set (user provided or from existing case), bypass the GenerateReaction flow, otherwise run it as normal
-		(if (size react_action_values)
-			;we don't need not_null nor dependent_queries since this is for details only
-			(call !PopulateFilteringQueriesForDetails (assoc
-				not_null_features_queries (list)
-				dependent_queries_list (list)
-				ignore_null_action_feature (= .false allow_nulls)
-			))
+		(if (or (size react_action_values) (= 0 (size action_features)))
+			.null
 
 			;else do the GenerateReaction flow here. If only one action feature, just react to that one feature
 			(= 1 (size action_features))
@@ -363,14 +359,6 @@
 						)
 				))
 			)
-
-			;else no action features, ensure correct case is ignored if applicable (eg, explaining an existing case)
-			(= 0 (size action_features))
-			(call !PopulateFilteringQueriesForDetails (assoc
-				not_null_features_queries (list)
-				dependent_queries_list (list)
-				ignore_null_action_feature .false
-			))
 
 			;else there are multiple action features, react to them one at a time
 			(let
@@ -471,6 +459,18 @@
 			)
 		)
 
+		;if !GenerateReaction wasn't called, e.g., action values were provided or there are no action features, the queries for
+		;details still need to be cached
+		(if (and details (not details_filtering_queries))
+			(call !PopulateFilteringQueriesWithoutReaction (assoc
+				custom_extra_filtering_queries filtering_queries
+				user_specified_constraints_query user_specified_constraints_query
+				ignore_null_action_feature (and (size action_features) (= .false allow_nulls))
+				;without action features there is no reaction that would have filtered out future cases
+				filter_future_cases (and (size action_features) (not impute_react))
+			))
+		)
+
 		;return based on whether audit data was requested
 		(if
 			(!= details .null)
@@ -485,6 +485,7 @@
 				ignore_case ignore_case
 				force_targetless force_targetless
 				data_params_map data_params_map
+				filtering_queries details_filtering_queries
 				details_time_series_filter_queries details_time_series_filter_queries
 			))
 
