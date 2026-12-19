@@ -1325,7 +1325,7 @@
 				))
 		))
 
-		;hierarchy max depth level has been reached
+		;hierarchy max depth level has been reached, start destroying extra cases since they are no longer allowed to fit into this trainee tree
 		(if (and create_subtrainees (= !autoHierarchyDepthLevel !autoHierarchyMaxDepth))
 			(seq
 				(assign_to_entities (assoc
@@ -1651,6 +1651,7 @@
 
 	;Recursively call 'contained_entities' on the entire hierarchy given a 'query' to output the accumulated list of matching entities
 	;where each entity id is a full path to the entity so it can be referenced from the base trainee
+	#{read_only .true idempotent .true protected .true}
 	hierarchy_contained_entities_query
 	(append
 		(contained_entities query)
@@ -1669,6 +1670,7 @@
 	)
 
 	;helper method called on subtrainees to set data params that are needed to do reacts without analyzing
+	#{read_only .true idempotent .true protected .true}
 	set_subtrainee_params_for_react
 	(assign_to_entities (assoc
 		!dataParametersMap trainee_dataparams_map
@@ -1992,5 +1994,333 @@
 	; path:  list of strings denoting the entity path to a subtrainee
 	!FriendlyPath
 	(filter !traineeContainer path .false)
+
+
+	!LeafNodeQueryInfluentialCases
+	(call !QueryInfluentialCases (assoc
+		action_feature action_feature
+		dt_parameter dt_parameter
+		p_parameter p_parameter
+		k_parameter k_parameter
+		data_params_map data_params_map
+		context_features context_features
+		context_values context_values
+		ignore_case ignore_case
+		focal_case focal_case
+		match_on_context_features match_on_context_features
+		allow_nulls allow_nulls
+		has_dependent_features has_dependent_features
+		use_differential_privacy use_differential_privacy
+		;any fanout filter queries are handled by the top level trainee and appended to 'custom_extra_filtering_queries'
+		filter_fanout_values .false
+		skip_time_series_filter skip_time_series_filter
+		skip_dynamic_deviations skip_dynamic_deviations
+		prepare_cluster_id_contexts prepare_cluster_id_contexts
+		user_specified_constraints_query user_specified_constraints_query
+		custom_extra_filtering_queries custom_extra_filtering_queries
+		constraint_queries constraint_queries
+		goal_features_map goal_features_map
+		tie_break_random_seed tie_break_random_seed
+		weight_feature weight_feature
+		valid_weight_feature valid_weight_feature
+		feature_weights feature_weights
+		feature_deviations feature_deviations
+		weight_selection weight_selection
+		numerical_precision numerical_precision
+		;do not use case weights for local data reacts since all accumulated relevant cases from hierarchy should be weighted evenly
+		use_case_weights .false
+		has_details .false
+		output_map .true
+		has_hierarchy .false
+		leaf_node_query .true
+	))
+
+	;Helper method for recursively running the query for influential cases in a hierarchy
+	#{read_only .true idempotent .true protected .true}
+	hierarchy_query_influential_cases
+	(let
+		(assoc
+			;if this is the top level trainee, and the dt_parameter is surprisal(distance),
+			;need to invert it so that all queries are using probabilities for the dynamic bandwith selection filter,
+			;and then convert results back to surprisal(distance) at the end for output
+			invert_distance_transform
+				(if
+					(and
+						(= .null !parentId)
+						(or (= dt_parameter 1) (= dt_parameter "surprisal"))
+					)
+					dt_parameter
+				)
+		)
+
+		(if invert_distance_transform
+			(assign (assoc
+				dt_parameter
+					(if (= "surprisal" dt_parameter)
+						"surprisal_to_prob"
+						(* -1 dt_parameter)
+					)
+			))
+		)
+
+		;if this is a leaf node in the hierarchy, just return results of a basic !QueryInfluentialCases
+		(if (= 0 (size !autoHierarchyIds))
+			(conclude
+				@(target .true "!LeafNodeQueryInfluentialCases")
+			)
+		)
+
+		;if this is the top level trainee and it has filter fanout values,
+		;generate the query here and explicitly pass it down the hierarchy as 'custom_extra_filtering_queries'
+		(if (= .null !parentId)
+			(if (and action_feature filter_fanout_values)
+				(accum (assoc
+					custom_extra_filtering_queries
+						(call !ConstructFanoutFeaturesQueries (assoc
+							predicting_features [action_feature]
+							case_id (if fanout_case_id fanout_case_id ignore_case)
+							;case_value_map is used if there is no case id
+							case_value_map (if (or fanout_case_id ignore_case) .null (zip context_features context_values))
+						))
+				))
+			)
+		)
+
+		(declare (assoc
+			cluster_cap_tuple
+				(call !QueryInfluentialCases (assoc
+					context_features context_features
+					context_values context_values
+					action_feature ".cluster_id"
+					dt_parameter dt_parameter
+					p_parameter p_parameter
+					k_parameter k_parameter
+					data_params_map data_params_map
+					ignore_case ignore_case
+					focal_case focal_case
+					match_on_context_features match_on_context_features
+					allow_nulls .false
+					has_dependent_features .false
+					use_differential_privacy .false
+					filter_fanout_values .false
+					skip_time_series_filter .false
+					prepare_cluster_id_contexts .false
+					user_specified_constraints_query user_specified_constraints_query
+					custom_extra_filtering_queries custom_extra_filtering_queries
+					constraint_queries constraint_queries
+					goal_features_map goal_features_map
+					tie_break_random_seed tie_break_random_seed
+					weight_selection weight_selection
+					numerical_precision numerical_precision
+					;do use case weights to determine which subtrainees should be queried
+					weight_feature ".case_weight"
+					use_case_weights .true
+					has_details .false
+					has_hierarchy .false
+				))
+
+			relevant_cluster_cases_map
+				(map
+					(lambda (let
+						(assoc subtrainee_id (concat !traineeId "_sub" (current_index 1)) )
+						(call_entity [!traineeContainer subtrainee_id] "hierarchy_query_influential_cases" (assoc
+							action_feature action_feature
+							dt_parameter dt_parameter
+							p_parameter p_parameter
+							k_parameter k_parameter
+							;pass in null to ensure each subtrainee uses its own data params
+							data_params_map .null
+							context_features context_features
+							context_values context_values
+							ignore_case ignore_case
+							focal_case focal_case
+							match_on_context_features match_on_context_features
+							allow_nulls allow_nulls
+							has_dependent_features has_dependent_features
+							use_differential_privacy use_differential_privacy
+							;any fanout filter queries are handled by the top level trainee and appended to 'custom_extra_filtering_queries'
+							filter_fanout_values .false
+							skip_time_series_filter skip_time_series_filter
+							prepare_cluster_id_contexts prepare_cluster_id_contexts
+							user_specified_constraints_query user_specified_constraints_query
+							custom_extra_filtering_queries custom_extra_filtering_queries
+							constraint_queries constraint_queries
+							goal_features_map goal_features_map
+							tie_break_random_seed tie_break_random_seed
+							weight_feature weight_feature
+							use_case_weights .false
+							weight_selection weight_selection
+							numerical_precision numerical_precision
+							has_details has_details
+							output_map .true
+						))
+					))
+
+					;unique assoc of cluster ids from candidate_case_values
+					(zip (last cluster_cap_tuple))
+				)
+
+			combined_influences_map
+				(append
+					;combine all the subtrainee cases and influences into one assoc where the indices are pair of [subtrainee_id case_id]
+					(apply "append" (values
+						(map
+							(lambda (let
+								(assoc sub_id (concat !traineeId "_sub" (current_index 1)) )
+
+								;change the assoc indices to be a pair such that the assoc is now [subtrainee_id case_id] -> influence weight
+								(zip
+									(map (lambda (append !traineeContainer sub_id (current_value )) ) (indices (current_value)))
+									(values (current_value))
+								)
+							))
+							relevant_cluster_cases_map
+						)
+					))
+
+					;local cases
+					@(target .true "!LeafNodeQueryInfluentialCases")
+				)
+
+			;sort subtrainee cases by their influences
+			sub_cases
+				(sort
+					(lambda
+						;decreasing order
+						(<
+							(get combined_influences_map [(current_value 1)])
+							(get combined_influences_map [(current_value 2)])
+						)
+					)
+					(indices combined_influences_map)
+				)
+
+			;if k_parameter is as static number, use that
+			num_relevant
+				(if (~ 0 k_parameter)
+					k_parameter
+
+					@(target .true "!DynamicBandwidthFilter")
+				)
+		))
+
+		;output a map of case id -> weight for only the most 'num_relevant' cases
+		(if output_map
+			(if invert_distance_transform
+				(map
+					(lambda
+						(if (= 1 invert_distance_transform)
+							(/ 1 (current_value))
+							;else convert from probability back to surprisal
+							(- (log (current_value)))
+						)
+					)
+					(keep combined_influences_map (trunc sub_cases num_relevant))
+				)
+
+				;just output the relevant cases in the map
+				(keep combined_influences_map (trunc sub_cases num_relevant))
+			)
+
+			;else output a tuple
+			(let
+				(assoc
+					relevant_cases (trunc sub_cases num_relevant)
+				)
+
+				;only top level call of this method could have action_feature specified
+				;if so, output tuple of [case_ids, weights, values]
+				(if action_feature
+					[
+						relevant_cases
+						@(target .true "!RelevantCaseWeightsWithDistanceTransformReversal")
+						(map (lambda (retrieve_from_entity (current_value) action_feature)) relevant_cases)
+					]
+
+					;else output pair of cases and weights
+					[
+						relevant_cases
+						@(target .true "!RelevantCaseWeightsWithDistanceTransformReversal")
+					]
+				)
+			)
+		)
+	)
+
+	;helper method to utput weights for relevant cases and to invert the weight back if distance transform was inverted
+	!RelevantCaseWeightsWithDistanceTransformReversal
+	(if invert_distance_transform
+		(map
+			(lambda
+				(if (= 1 invert_distance_transform)
+					(/ (current_value))
+					;else convert from probability back to surprisal
+					(- (log (current_value)))
+				)
+			)
+			(unzip combined_influences_map relevant_cases)
+		)
+
+		(unzip combined_influences_map relevant_cases)
+	)
+
+	;helper method to return num_relevant given a number of probabilities and the k parameter
+	!DynamicBandwidthFilter
+	(let
+		(assoc
+			combined_map (unzip combined_influences_map (trunc sub_cases 20))
+			probs (values combined_map)
+			num_probs (size probs)
+			total_prob (first probs)
+			first_prob (first probs)
+			k_parameter (or k_parameter (get data_params_map "k"))
+		)
+
+		(declare (assoc
+			marginal_cutoff (if (~ [] k_parameter) (first k_parameter) 0.05)
+			min_k (if (~ [] k_parameter) (get k_parameter 1) k_parameter)
+
+			;if k_parameter is a tuple of size 4, the last value is how many extra cases need to be pulled
+			extra_num_cases
+				(if (= 4 (size k_parameter))
+					(last k_parameter)
+					0
+				)
+
+			num_relevant
+				(while (< (current_index) num_probs)
+					(if (> (current_index) 0)
+						(let
+							(assoc prob (get probs (current_index 1)) )
+							(accum (assoc total_prob prob ))
+
+							(if (and
+									(> total_prob 1.25)
+									(or
+										;marginal probability is less than marginal cutoff
+										(< (/ prob total_prob) marginal_cutoff)
+										;delta to first prob is >= 20 %, i.e. the difference is large enough to not have to accumulate to reach the marginal cutoff.
+										(>= (/ (- first_prob prob) first_prob) 0.2)
+									)
+									;and it's different from the previous probability
+									;to ensure all equidistant cases are considered
+									(!= prob (get probs (- (current_index) 1) )  )
+								)
+								(conclude (current_index) )
+							)
+						)
+					)
+
+					(+ (current_index) 1)
+				)
+		))
+
+		(if (< num_relevant min_k)
+			(+ min_k extra_num_cases)
+
+			(+ num_relevant extra_num_cases)
+		)
+	)
+
 
 }
