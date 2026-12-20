@@ -1,0 +1,578 @@
+;Validates that a trainee with auto-hierarchy enabled uses its entire hierarchy (root + all subtrainees) for its react flows,
+;producing results similar to a flat trainee trained on the exact same data.
+;Results are expected to be similar but not necessarily identical, since the hierarchical trainee is analyzed on its reduced
+;(case weighted) data and queries are routed to subtrainees via an imperfect clustering.
+;Similarity conviction and distance contribution are not yet fully supported with hierarchies and are not tested here.
+(seq
+	(assign_to_entities (load "unit_test.amlg"))
+	;"howso" is the hierarchical trainee. Return validation is disabled because internal API calls made while building
+	;the hierarchy (e.g., create_subtrainee during a split train) call !Return without a payload, and the injected
+	;validation code then picks up the outer train's accumulated payload via dynamic scope
+	(call (load "unit_test_howso.amlg") (assoc name "ut_h_hierarchy_vs_flat.amlg" do_return_validation .false))
+
+	;flat trainee trained on the exact same data, used as the reference
+	(destroy_entities "howso_flat")
+	(load_entity "../howso.amlg" "howso_flat" .null .false {escape_resource_name .false escape_contained_resource_names .false})
+	(assign_to_entities "howso_flat" (assoc filepath "../"))
+	(call_entity "howso_flat" "initialize" (assoc trainee_id "flat"))
+
+	(set_rand_seed "hierarchy_vs_flat")
+
+	(declare (assoc
+		features ["x" "y" "z" "c" "t"]
+		context_features ["x" "y" "z"]
+		feature_attributes
+			{
+				"x" {"type" "continuous"}
+				"y" {"type" "continuous"}
+				"z" {"type" "continuous"}
+				"c" {"type" "nominal"}
+				"t" {"type" "continuous"}
+			}
+		;four well separated clusters, ~30 units apart, std ~1.5 within each
+		cluster_centers
+			{
+				"A" [-15 -15 -15]
+				"B" [15 -15 15]
+				"C" [-15 15 10]
+				"D" [15 15 -12]
+			}
+		;approximately normal noise with the given standard deviation, from the sum of 4 uniforms
+		noise (lambda (* std 1.7320508 (- (+ (rand) (rand) (rand) (rand)) 2)))
+	))
+
+	(declare (assoc
+		;generates n cases per cluster as [x y z c t], where t = x + 2y - z + small noise
+		make_cases
+			(lambda
+				(apply "append" (map
+					(lambda (let
+						(assoc label (current_value 1) center (get cluster_centers (current_value 1)))
+						(map
+							(lambda (let
+								(assoc
+									x (+ (get center 0) (call noise (assoc std 1.5)))
+									y (+ (get center 1) (call noise (assoc std 1.5)))
+									z (+ (get center 2) (call noise (assoc std 1.5)))
+								)
+								[x y z (concat label) (+ x (* 2 y) (- z) (call noise (assoc std 0.5)))]
+							))
+							(range 1 n)
+						)
+					))
+					(sort (indices cluster_centers))
+				))
+			)
+	))
+
+	(declare (assoc
+		;shuffled so that every training batch, and thus the initial clustering, includes all clusters
+		training_data (rand (call make_cases (assoc n 150)) 600 .true)
+		test_data (call make_cases (assoc n 10))
+	))
+
+	(declare (assoc
+		test_contexts (map (lambda (trunc (current_value) 3)) test_data)
+		training_rows_set (zip (map (lambda (unparse (current_value))) training_data))
+
+		;outputs the payload of calling 'method' on both trainees as a pair: [hierarchical flat]
+		call_both
+			(lambda (map
+				(lambda (get (call_entity (current_value) method (append payload  )) [1 "payload"]))
+				["howso" "howso_flat"]
+			))
+
+		;outputs the average, across all reacts, of the fraction of the hierarchical trainee's top m influential cases that are
+		;among the flat trainee's influential cases, where m is the smaller of the two numbers of influential cases.
+		;The numbers of influential cases and their order may differ since the trainees' hyperparameters differ, but the most
+		;influential cases found via the hierarchy should be among those found in the flat trainee.
+		;Cases are matched by their x value since all x values are unique.
+		influential_overlap
+			(lambda (let
+				(assoc
+					;lists of x values of the influential cases for each react, sorted by decreasing influence
+					hier_lists (map (lambda (map (lambda (first (current_value))) (current_value))) (get hier_result ["influential_cases" "values"]))
+					flat_lists (map (lambda (map (lambda (first (current_value))) (current_value))) (get flat_result ["influential_cases" "values"]))
+				)
+				(declare (assoc
+					overlaps
+						(map
+							(lambda (let
+								(assoc
+									flat_set (zip (get flat_lists (current_index 1)))
+									hier_top (trunc (current_value 1) (min (size (current_value 1)) (size (get flat_lists (current_index 1)))))
+								)
+								(/
+									(size (filter (lambda (contains_index flat_set (current_value))) hier_top))
+									(size hier_top)
+								)
+							))
+							hier_lists
+						)
+				))
+				(/ (apply "+" overlaps) (size overlaps))
+			))
+
+		;mean absolute error of the first action value of each react in 'result' vs the true value at index 'true_index' of test_data
+		mae
+			(lambda (/
+				(apply "+" (map
+					(lambda (abs (- (first (current_value)) (get test_data [(current_index 1) true_index]))))
+					(get result "action_values")
+				))
+				(size test_data)
+			))
+
+		;number of rows in 'rows' that are exact copies of a training case
+		num_training_duplicates
+			(lambda (size (filter (lambda (contains_index training_rows_set (unparse (current_value)))) rows)))
+	))
+
+	;-------------------------------------------------------------------------------------------------
+	; build both trainees
+	;-------------------------------------------------------------------------------------------------
+	(call_entity "howso_flat" "set_feature_attributes" (assoc feature_attributes feature_attributes))
+	(call_entity "howso_flat" "train" (assoc features features cases training_data))
+	(call_entity "howso_flat" "analyze")
+
+	(call_entity "howso" "set_feature_attributes" (assoc feature_attributes feature_attributes))
+	(declare (assoc
+		auto_ablation_params
+			(assoc
+				auto_hierarchy_enabled .true
+				;TODO: 26475: aggregate a unified data parameters for unweighted queries, change min_num_cases to a lower value such as 80 to create and test a multi-level hierarchy
+				;Note: multi-level heirarchy is expected to lower overlap/similarity between flat and hierarchy, thresholds in this test may need to be loosened
+				min_num_cases 120
+				max_num_cases 200
+				reduce_max_cases 120
+				hierarchy_clustering_ratio 0.05
+			)
+	))
+	(call_entity "howso" "set_auto_ablation_params" auto_ablation_params)
+	(call_entity "howso" "train" (assoc features features cases training_data))
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 0: structure, every training case is stored exactly once somewhere in the hierarchy
+	;-------------------------------------------------------------------------------------------------
+	(print "\nStructure:\n")
+	(declare (assoc
+		hierarchy (get (call_entity "howso" "get_hierarchy" (assoc internal_only .true)) [1 "payload"])
+		;ids of all cases in the hierarchy, cases in subtrainees are paths relative to the root trainee
+		hier_case_ids (call_entity "howso" "hierarchy_contained_entities_query" (assoc query (query_exists "x")))
+		num_root_cases (size (contained_entities "howso" (query_exists "x")))
+	))
+	(print "Hierarchy: " hierarchy "\n")
+
+	(print "Root trainee has subtrainees: ")
+	(call assert_true (assoc obs (> (size (get hierarchy "children")) 0)))
+
+	(print "Root trainee holds only a subset of the cases: ")
+	(call assert_true (assoc obs (< num_root_cases (size training_data))))
+
+	(print "All cases are stored in the hierarchy: ")
+	(call assert_same (assoc obs (size hier_case_ids) exp (size training_data)))
+
+	(print "Each training case is stored exactly once: ")
+	(call assert_same (assoc
+		obs (sort (map (lambda (retrieve_from_entity (append "howso" (current_value)) "x")) hier_case_ids))
+		exp (sort (map (lambda (first (current_value))) training_data))
+	))
+
+	(call exit_if_failures (assoc msg "Hierarchy structure"))
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 1: discriminative reacts
+	;-------------------------------------------------------------------------------------------------
+	(print "\nDiscriminative reacts:\n")
+	(declare (assoc
+		c_results
+			(call call_both (assoc
+				method "react"
+				payload
+					(assoc
+						context_features context_features
+						context_values test_contexts
+						action_features ["c"]
+						details {"influential_cases" .true}
+					)
+			))
+		t_results
+			(call call_both (assoc
+				method "react"
+				payload
+					(assoc
+						context_features context_features
+						context_values test_contexts
+						action_features ["t"]
+						details {"influential_cases" .true}
+					)
+			))
+	))
+
+	(declare (assoc
+		c_overlap (call influential_overlap (assoc hier_result (first c_results) flat_result (last c_results)))
+		t_overlap (call influential_overlap (assoc hier_result (first t_results) flat_result (last t_results)))
+		hier_t_mae (call mae (assoc result (first t_results) true_index 4))
+		flat_t_mae (call mae (assoc result (last t_results) true_index 4))
+	))
+	(print "Influential case overlap with flat, c: " c_overlap " t: " t_overlap "\n")
+	(print "MAE of t, hierarchy: " hier_t_mae " flat: " flat_t_mae "\n")
+
+	(print "Nominal predictions match flat: ")
+	(call assert_same (assoc obs (get (first c_results) "action_values") exp (get (last c_results) "action_values")))
+
+	(print "Nominal predictions are correct: ")
+	(call assert_same (assoc
+		obs (get (first c_results) "action_values")
+		exp (map (lambda [(get (current_value 1) 3)]) test_data)
+	))
+
+	(print "Continuous MAE similar to flat: ")
+	(call assert_approximate (assoc obs hier_t_mae exp flat_t_mae percent 0.25))
+
+	(print "Influential cases for nominal action mostly match flat: ")
+	(call assert_true (assoc obs (>= c_overlap 0.55))) ;;;75
+
+	(print "Influential cases for continuous action mostly match flat: ")
+	(call assert_true (assoc obs (>= t_overlap 0.55))) ;;;75
+
+	(call exit_if_failures (assoc msg "Discriminative reacts"))
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 2: generative reacts
+	;-------------------------------------------------------------------------------------------------
+	(print "\nGenerative reacts:\n")
+	(declare (assoc
+		gen_always
+			(get
+				(call_entity "howso" "react" (assoc
+					action_features features
+					desired_conviction 5
+					generate_new_cases "always"
+					num_cases_to_generate 20
+				))
+				[1 "payload" "action_values"]
+			)
+	))
+	(print "Generated requested number of unique cases: ")
+	(call assert_same (assoc obs (size gen_always) exp 20))
+	(print "No generated case duplicates a training case: ")
+	(call assert_same (assoc obs (call num_training_duplicates (assoc rows gen_always)) exp 0))
+
+	;generate the nominal feature given all the other exact feature values of a case that is stored in a subtrainee, with a very
+	;high desired conviction, so that unless unique cases are required the case itself is output.
+	;Unique generation must detect that case in the subtrainee and output a different nominal value instead.
+	(declare (assoc
+		sub_case_row
+			(retrieve_from_entity
+				(append "howso" (first (filter (lambda (~ [] (current_value))) hier_case_ids)))
+				features
+			)
+	))
+	(declare (assoc
+		near_copy_results
+			(map
+				(lambda
+					(get
+						(call_entity "howso" "react" (assoc
+							context_features ["x" "y" "z" "t"]
+							context_values [(unzip (zip features sub_case_row) ["x" "y" "z" "t"])]
+							action_features ["c"]
+							desired_conviction 1e6
+							generate_new_cases (current_value 1)
+							num_cases_to_generate 10
+						))
+						[1 "payload" "action_values"]
+					)
+				)
+				["no" "always"]
+			)
+	))
+	(declare (assoc
+		;rebuild the full rows of the generated cases in the order of features
+		to_rows
+			(lambda (map
+				(lambda (modify sub_case_row 3 (first (current_value))))
+				(filter (lambda (!= .null (first (current_value)))) generated)
+			))
+	))
+	(declare (assoc
+		near_copy_rows_no (call to_rows (assoc generated (first near_copy_results)))
+		near_copy_rows_always (call to_rows (assoc generated (last near_copy_results)))
+	))
+	(print "Near copies with generate_new_cases 'no' that duplicate the subtrainee case: " (call num_training_duplicates (assoc rows near_copy_rows_no)) "\n")
+	(print "Near copies with generate_new_cases 'always' generated: " (size near_copy_rows_always) "\n")
+
+	(print "Without unique generation, the subtrainee case is output as-is: ")
+	(call assert_true (assoc obs (> (call num_training_duplicates (assoc rows near_copy_rows_no)) 0)))
+
+	(print "With unique generation, the subtrainee case is never output: ")
+	(call assert_same (assoc obs (call num_training_duplicates (assoc rows near_copy_rows_always)) exp 0))
+
+	(call exit_if_failures (assoc msg "Generative reacts"))
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 3: react_aggregate
+	;-------------------------------------------------------------------------------------------------
+	(print "\nReact aggregate:\n")
+	(declare (assoc
+		agg_results
+			(call call_both (assoc
+				method "react_aggregate"
+				payload
+					(assoc
+						context_features context_features
+						action_features ["t"]
+						details {"feature_full_residuals" .true "feature_robust_accuracy_contributions" .true}
+					)
+			))
+	))
+	(declare (assoc
+		hier_contributions (get (first agg_results) ["feature_robust_accuracy_contributions" "t"])
+		flat_contributions (get (last agg_results) ["feature_robust_accuracy_contributions" "t"])
+	))
+	(print "Robust accuracy contributions for t, hierarchy: " (map (lambda (first (current_value))) hier_contributions)
+		" flat: " (map (lambda (first (current_value))) flat_contributions) "\n"
+	)
+	(print "Full residual of t, hierarchy: " (get (first agg_results) ["feature_full_residuals" "t" 0])
+		" flat: " (get (last agg_results) ["feature_full_residuals" "t" 0]) "\n"
+	)
+
+	(print "Robust accuracy contributions are output for the same features as flat: ")
+	(call assert_same (assoc obs (sort (indices hier_contributions)) exp (sort (indices flat_contributions))))
+
+	;these are sampled estimates, the flat trainee's own values vary by ~1 between runs
+	(print "Robust accuracy contributions are similar to flat: ")
+	(call assert_approximate (assoc
+		obs (map (lambda (first (current_value))) (remove hier_contributions "t"))
+		exp (map (lambda (first (current_value))) (remove flat_contributions "t"))
+		thresh 2.5
+	))
+
+	(call exit_if_failures (assoc msg "React aggregate"))
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 4: react details
+	;-------------------------------------------------------------------------------------------------
+	(print "\nReact details:\n")
+	(declare (assoc
+		detail_results
+			(call call_both (assoc
+				method "single_react"
+				payload
+					(assoc
+						context_features context_features
+						context_values (first test_contexts)
+						action_features ["t"]
+						details
+							{
+								"influential_cases" .true
+								"most_similar_cases" .true
+								"num_most_similar_cases" 5
+								"boundary_cases" .true
+								"case_full_accuracy_contributions" .true
+								"feature_full_residuals_for_case" .true
+								"feature_full_accuracy_contributions" .true
+								"prediction_stats" .true
+							}
+					)
+			))
+	))
+	(declare (assoc
+		hier_details (first detail_results)
+		flat_details (last detail_results)
+		;wraps the rows of a single react's case detail so that it can be passed to influential_overlap
+		as_batch (lambda {"influential_cases" {"values" [rows]}})
+	))
+	(declare (assoc
+		details_influential_overlap
+			(call influential_overlap (assoc
+				hier_result (call as_batch (assoc rows (get hier_details ["influential_cases" "values"])))
+				flat_result (call as_batch (assoc rows (get flat_details ["influential_cases" "values"])))
+			))
+		details_similar_overlap
+			(call influential_overlap (assoc
+				hier_result (call as_batch (assoc rows (get hier_details ["most_similar_cases" "values"])))
+				flat_result (call as_batch (assoc rows (get flat_details ["most_similar_cases" "values"])))
+			))
+		details_boundary_overlap
+			(call influential_overlap (assoc
+				hier_result (call as_batch (assoc rows (get hier_details ["boundary_cases" "values"])))
+				flat_result (call as_batch (assoc rows (get flat_details ["boundary_cases" "values"])))
+			))
+		hier_case_contributions (map (lambda (first (get (current_value) "accuracy_contribution"))) (get hier_details "case_full_accuracy_contributions"))
+		hier_feature_contributions (map (lambda (first (current_value))) (get hier_details "feature_full_accuracy_contributions"))
+		flat_feature_contributions (map (lambda (first (current_value))) (get flat_details "feature_full_accuracy_contributions"))
+	))
+	(print "Overlap with flat of influential cases: " details_influential_overlap
+		" most similar cases: " details_similar_overlap
+		" boundary cases: " details_boundary_overlap "\n"
+	)
+	(print "Case accuracy contributions: " hier_case_contributions "\n")
+	(print "Feature accuracy contributions, hierarchy: " hier_feature_contributions " flat: " flat_feature_contributions "\n")
+
+	(print "Influential cases mostly match flat: ")
+	(call assert_true (assoc obs (>= details_influential_overlap 0.6)))
+
+	(print "Most similar cases mostly match flat: ")
+	(call assert_true (assoc obs (>= details_similar_overlap 0.6)))
+
+	(print "Boundary cases are output and partially match flat: ")
+	(call assert_true (assoc obs (and (> (size (get hier_details ["boundary_cases" "values"])) 0) (>= details_boundary_overlap 0.4))))
+
+	;if a held out case were not actually held out, its accuracy contribution would be 0
+	(print "Case accuracy contributions are computed for held out cases: ")
+	(call assert_true (assoc obs (and
+		(> (size hier_case_contributions) 0)
+		(> (size (filter (lambda (!= 0 (current_value))) hier_case_contributions)) 0)
+	)))
+
+	;t = x + 2y - z, so y contributes the most in both
+	(print "Feature accuracy contributions rank y highest, as in flat: ")
+	(call assert_same (assoc
+		obs (first (sort (lambda (> (get hier_feature_contributions (current_value 1)) (get hier_feature_contributions (current_value)))) (indices hier_feature_contributions)))
+		exp (first (sort (lambda (> (get flat_feature_contributions (current_value 1)) (get flat_feature_contributions (current_value)))) (indices flat_feature_contributions)))
+	))
+
+	(print "Feature residuals for case are output for all features: ")
+	(call assert_same (assoc obs (sort (indices (get hier_details "feature_full_residuals_for_case"))) exp (sort (indices (get flat_details "feature_full_residuals_for_case")))))
+
+	(print "Prediction stats are output: ")
+	(call assert_not_null (assoc obs (get hier_details ["prediction_stats" "mae" "t"])))
+
+	(call exit_if_failures (assoc msg "React details"))
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 5: identical hyperparameters on every trainee in the hierarchy and on the flat trainee
+	;   With the same static k, p and distance transform everywhere, the only remaining source of difference is the routing
+	;   of the query to subtrainees, so the influential cases of reacts within clusters should match the flat trainee exactly.
+	;-------------------------------------------------------------------------------------------------
+	(print "\nIdentical hyperparameters:\n")
+	(declare (assoc
+		pinned_params
+			{
+				data_parameters_map {}
+				default_data_parameters_map {"k" 8 "p" 2 "dt" -1}
+			}
+		;unique paths of all subtrainees that contain cases
+		subtrainee_paths
+			(values (zip
+				(map
+					(lambda (unparse (trunc (current_value))))
+					(filter (lambda (~ [] (current_value))) hier_case_ids)
+				)
+				(map
+					(lambda (trunc (current_value)))
+					(filter (lambda (~ [] (current_value))) hier_case_ids)
+				)
+			))
+
+		;outputs the payload of a discriminative react with influential cases on both trainees as a pair: [hierarchical flat]
+		react_both
+			(lambda
+				(call call_both (assoc
+					method "react"
+					payload
+						(assoc
+							context_features context_features
+							context_values test_contexts
+							action_features action_features
+							details {"influential_cases" .true}
+						)
+				))
+			)
+	))
+	(call_entity "howso_flat" "set_params" pinned_params)
+	(call_entity "howso" "set_params" pinned_params)
+	(map (lambda (call_entity (append "howso" (current_value)) "set_params" pinned_params)) subtrainee_paths)
+
+	(declare (assoc
+		pinned_c_results (call react_both (assoc action_features ["c"]))
+		pinned_t_results (call react_both (assoc action_features ["t"]))
+	))
+	(declare (assoc
+		pinned_c_overlap (call influential_overlap (assoc hier_result (first pinned_c_results) flat_result (last pinned_c_results)))
+		pinned_t_overlap (call influential_overlap (assoc hier_result (first pinned_t_results) flat_result (last pinned_t_results)))
+	))
+	(print "Influential case overlap with flat, c: " pinned_c_overlap " t: " pinned_t_overlap "\n")
+
+	(print "Influential cases for nominal action match flat: ")
+	(call assert_same (assoc obs pinned_c_overlap exp 1))
+
+	(print "Influential cases for continuous action match flat: ")
+	(call assert_same (assoc obs pinned_t_overlap exp 1))
+
+	(print "Influence weights match flat: ")
+	;compare only the x value and influence weight of each influential case, the session training indices differ
+	(call assert_approximate (assoc
+		obs (map (lambda (map (lambda [(first (current_value 1)) (last (current_value 1))]) (current_value))) (get (first pinned_t_results) ["influential_cases" "values"]))
+		exp (map (lambda (map (lambda [(first (current_value 1)) (last (current_value 1))]) (current_value))) (get (last pinned_t_results) ["influential_cases" "values"]))
+		thresh 1e-6
+	))
+
+	(print "Continuous predictions match flat: ")
+	(call assert_approximate (assoc
+		obs (get (first pinned_t_results) "action_values")
+		exp (get (last pinned_t_results) "action_values")
+		thresh 1e-6
+	))
+
+	(call exit_if_failures (assoc msg "Identical hyperparameters"))
+
+	; -------------------------------------------------------------------------------------------------
+	; tier 6: control, verifies that the comparisons above are sensitive to whether the whole hierarchy is used
+	; -------------------------------------------------------------------------------------------------
+	(print "\nControl, root trainee only:\n")
+	(call_entity "howso" "set_auto_ablation_params" (append auto_ablation_params {auto_hierarchy_enabled .false}))
+	(declare (assoc
+		root_only_c_overlap
+			(call influential_overlap (assoc
+				hier_result (first (call react_both (assoc action_features ["c"])))
+				flat_result (last pinned_c_results)
+			))
+	))
+	(print "Influential case overlap with flat, root only: " root_only_c_overlap "\n")
+
+	(print "Using the whole hierarchy matches flat better than using only the root trainee: ")
+	(call assert_true (assoc obs (> pinned_c_overlap (+ root_only_c_overlap 0.3))))
+
+	(call exit_if_failures (assoc msg "Root only control"))
+
+	;re-enable the hierarchy
+	(call_entity "howso" "set_auto_ablation_params" auto_ablation_params)
+
+	;-------------------------------------------------------------------------------------------------
+	; tier 7: react_aggregate residuals with identical hyperparameters on every trainee
+	;   Leave-one-out reacts on the root trainee's cases have the same error in both trainees, so full residuals,
+	;   which are computed over the root trainee's cases, should be similar to the flat trainee's.
+	;-------------------------------------------------------------------------------------------------
+	(print "React aggregate with identical hyperparameters:\n ")
+	(declare (assoc
+		pinned_agg_results
+			(call call_both (assoc
+				method "react_aggregate"
+				payload
+					(assoc
+						context_features context_features
+						action_features ["t"]
+						details {"feature_full_residuals" .true}
+					)
+			))
+	))
+	(print "Full residual of t, hierarchy: " (get (first pinned_agg_results) ["feature_full_residuals" "t" 0])
+		" flat: " (get (last pinned_agg_results) ["feature_full_residuals" "t" 0]) "
+"
+	)
+
+	(print "Full residuals are similar to flat: ")
+	(call assert_approximate (assoc
+		obs (get (first pinned_agg_results) ["feature_full_residuals" "t" 0])
+		exp (get (last pinned_agg_results) ["feature_full_residuals" "t" 0])
+		percent 0.35
+	))
+
+	(call exit_if_failures (assoc msg "React aggregate with identical hyperparameters"))
+
+	(destroy_entities "howso_flat")
+	(call exit_if_failures (assoc msg unit_test_name ))
+)

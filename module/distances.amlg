@@ -37,7 +37,34 @@
 						local_cases_tuple
 					)
 
-					;else query local cases here
+					has_hierarchy
+					(call !QueryInfluentialCases (assoc
+						context_features context_features
+						context_values context_values
+						p_parameter p_parameter
+						k_parameter (if (~ 0 k_parameter) (min 15 (+ k_parameter 1)) (append k_parameter 1))
+						dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+						feature_weights feature_weights
+						feature_deviations (if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+						tie_break_random_seed (rand)
+						numerical_precision "precise"
+						has_hierarchy .true
+
+						;run the most basic nearest query, so overwrite these to prevent any extra logic besides the query itself
+						has_details .false
+						use_case_weights .null
+						valid_weight_feature .false
+						goal_features_map .null
+						has_dependent_features .false
+						custom_extra_filtering_queries filtering_queries
+						constraint_queries .null
+						match_on_context_features .false
+						skip_dynamic_deviations .true
+						prepare_cluster_id_contexts .false
+						skip_time_series_filter .true
+					))
+
+					;else query local trainee cases
 					(compute_on_contained_entities
 						filtering_queries
 						(query_nearest_generalized_distance
@@ -79,25 +106,20 @@
 						)
 						distance_precision_epsilon
 					)
-					(contained_entities
-						filtering_queries
-						(query_not_in_entity_list (first local_data_cases_tuple))
-						(query_within_generalized_distance
+					(if has_hierarchy
+						(call !LocalWithinDistanceHierarchy (assoc
 							;distance_precision_epsilon for defining whether two values are equal within acceptable precision
-							(+ (* distance_precision_epsilon (last (last local_data_cases_tuple))) (last (last local_data_cases_tuple)) )
-							context_features
-							context_values
-							p_parameter
-							feature_weights
-							!queryFeatureAttributeTypeMap
-							(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
-							.null ;selection features
-							(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-							.null ;weight
-							"fixed rand seed"
-							.null ;radius label
-							"precise"
-						)
+							within_distance (+ (* distance_precision_epsilon (last (last local_data_cases_tuple)) ) (last (last local_data_cases_tuple)) )
+							entity_ids (first local_data_cases_tuple)
+						))
+
+						;else just call the within distance query without any hierarchy overhead
+						(call subtrainee_within_distance_query (assoc
+							;distance_precision_epsilon for defining whether two values are equal within acceptable precision
+							within_distance (+ (* distance_precision_epsilon (last (last local_data_cases_tuple)) ) (last (last local_data_cases_tuple)) )
+							entity_ids (first local_data_cases_tuple)
+							dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+						))
 					)
 				)
 		))
@@ -827,6 +849,7 @@
 			distance_precision_epsilon 2.220446049250313e-16
 		)
 		(if (= "max" new_case_threshold)
+			;TODO: 26469: add support for distance contributions via hierarchy
 			(apply "max"
 				(compute_on_contained_entities
 					filtering_queries
@@ -850,133 +873,405 @@
 			)
 
 			(= "most_similar" new_case_threshold)
-			(seq
-				(if (= .null closest_case)
-					(assign (assoc closest_case (first entity_ids_to_compute) ))
+			(if has_hierarchy
+				(apply "min"
+					(apply "append"
+						(call !LocalMinDistanceInHierarchy (assoc
+							;find the closest distance to this one 'closest' case
+							entity_ids_to_compute [(first entity_ids_to_compute)]
+						))
+					)
 				)
-				(assign (assoc
-					closest_dist_to_closest_case
-						(compute_on_contained_entities
-							filtering_queries
-							(query_not_in_entity_list (list closest_case))
-							;Filters out the closest case itself
-							(query_nearest_generalized_distance
-								;limit the number of considered nearby neighbors by limiting the bandwidth of local minimum distance
-								;comparison for density-based anonymity preservation, for performance reasons.
-								;May be more accuraty to remove the limit of 15 in the future.
-								1
-								feature_labels
-								closest_case
-								p_parameter
-								feature_weights
-								!queryFeatureAttributeTypeMap
-								;Feature deviations are not used in order to ensure that privacy is maximally preserved.
-								;If feature deviations are used, duplicate cases may be deemed private.
-								(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
-								.null ;selection features
-								;dt = 1 means return computed distance to each case
-								(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-								.null ;weight
-								(rand)
-								.null ;radius
-								"precise"
-							)
+
+				;else run on base trainee
+				(seq
+					(if (= .null closest_case)
+						(assign (assoc closest_case (first entity_ids_to_compute) ))
+					)
+					;find the dist to closest_case
+					(first (compute_on_contained_entities
+						filtering_queries
+						(query_not_in_entity_list [closest_case])
+						;Filters out the closest case itself
+						(query_nearest_generalized_distance
+							;limit the number of considered nearby neighbors by limiting the bandwidth of local minimum distance
+							;comparison for density-based anonymity preservation, for performance reasons.
+							;May be more accuraty to remove the limit of 15 in the future.
+							1
+							feature_labels
+							closest_case
+							p_parameter
+							feature_weights
+							!queryFeatureAttributeTypeMap
+							;Feature deviations are not used in order to ensure that privacy is maximally preserved.
+							;If feature deviations are used, duplicate cases may be deemed private.
+							(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+							.null ;selection features
+							;dt = 1 means return computed distance to each case
+							(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+							.null ;weight
+							(rand)
+							.null ;radius
+							"precise"
 						)
-				))
-				(first (values closest_dist_to_closest_case))
+					))
+				)
 			)
 
 			;else "min" new_case_threshold
 			(let
 				(assoc
 					local_nearest_values
-						(map
-							(lambda (first
-								(compute_on_contained_entities
-									filtering_queries
-									(query_not_in_entity_list [(current_value 1)])
-									(query_nearest_generalized_distance
-										1
-										feature_labels
-										(current_value)
-										p_parameter
-										feature_weights
-										!queryFeatureAttributeTypeMap
-										(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
-										.null ;selection features
-										(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-										.null ;weight
-										(rand)
-										.null ;radius
-										"precise"
+						(if has_hierarchy
+							;returns a list of closest case for each relevant trainee in hierarchy for each entity in entity_ids_to_compute
+							(call !LocalMinDistanceInHierarchy)
+
+							;else run on base trainee
+							(map
+								(lambda (first
+									(compute_on_contained_entities
+										filtering_queries
+										(query_not_in_entity_list [(current_value 1)])
+										(query_nearest_generalized_distance
+											1
+											feature_labels
+											(current_value)
+											p_parameter
+											feature_weights
+											!queryFeatureAttributeTypeMap
+											(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+											.null ;selection features
+											(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+											.null ;weight
+											(rand)
+											.null ;radius
+											"precise"
+										)
 									)
-								)
-							))
-							entity_ids_to_compute
+								))
+								entity_ids_to_compute
+							)
 						)
 				)
-				(declare (assoc local_min (apply "min" local_nearest_values) ))
+				(declare (assoc
+					local_min
+						(apply "min"
+							(if has_hierarchy
+								(apply "append" local_nearest_values)
+								 local_nearest_values
+							)
+						)
+				))
 				(if (> local_min 0) (conclude local_min) )
 
-				;replace all 0s with each of those cases' distances to their one closest non-zero distance neighbor
-				(apply "min"
-					(map
+				(if has_hierarchy
+					@(target .true "!LocalFindClosestNonZeroInHierarchy")
+
+					;replace all 0s with each of those cases' distances to their one closest non-zero distance neighbor
+					(apply "min" (map
 						(lambda
 							(if (= 0 (current_value))
 								(let
 									(assoc
 										case_values (retrieve_from_entity (get entity_ids_to_compute (current_index 1)) feature_labels)
+										entity_path []
 									)
 									;grab the nearest case, while ignoring all cases (perfect matches) within distance_precision_epsilon of this case
-									(first
-										(compute_on_contained_entities
-											filtering_queries
-											(query_not_in_entity_list
-												(contained_entities
-													(query_within_generalized_distance
-														distance_precision_epsilon
-														feature_labels
-														case_values
-														p_parameter
-														.null ;feature_weights
-														!queryFeatureAttributeTypeMap
-														(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
-														.null ;selection features
-														(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-														.null ; weight_feature .null
-														(rand)
-														.null ;radius
-														"precise"
-													)
-												)
-											)
-											(query_nearest_generalized_distance
-												1
-												feature_labels
-												case_values
-												p_parameter
-												feature_weights
-												!queryFeatureAttributeTypeMap
-												(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
-												.null ;selection features
-												(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
-												.null ;weight
-												(rand)
-												.null ;radius
-												"precise"
-											)
-										)
-									)
+									@(target .true "!ClosestNonZeroQuery")
 								)
 								;else leave value as-is
 								(current_value)
 							)
 						)
 						local_nearest_values
-					)
+					))
 				)
 			)
 		)
 	)
 
+	;helper method to find the closest non zero case given that entity_ids_to_compute are in a hierarchy
+	!LocalFindClosestNonZeroInHierarchy
+	(apply "min"
+		(apply "append" (map
+			(lambda (let
+				(assoc entity_index (current_index 1))
+				;iterate over each relevant trainee's closest value
+				(map
+					(lambda
+						(if (= 0 (current_value))
+							(let
+								(assoc
+									case_values (retrieve_from_entity (get entity_ids_to_compute entity_index) feature_labels)
+									entity_path (trunc (get entity_ids_to_compute entity_index))
+								)
+								;grab the nearest case, while ignoring all cases (perfect matches) within distance_precision_epsilon of this case
+								@(target .true "!ClosestNonZeroQuery")
+							)
+
+							;else leave value as-is
+							(current_value)
+						)
+					)
+					;list of each relevant trainee's closest value
+					(current_value)
+				)
+			))
+			local_nearest_values
+		))
+	)
+
+	;helper method to find nearest case while ignoring all cases (perfect matches) within distance_precision_epsilon of this case
+	!ClosestNonZeroQuery
+	(first
+		(compute_on_contained_entities entity_path
+			filtering_queries
+			(query_not_in_entity_list
+				(contained_entities entity_path
+					(query_within_generalized_distance
+						distance_precision_epsilon
+						feature_labels
+						case_values
+						p_parameter
+						.null ;feature_weights
+						!queryFeatureAttributeTypeMap
+						(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+						.null ;selection features
+						(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+						.null ; weight_feature .null
+						(rand)
+						.null ;radius
+						"precise"
+					)
+				)
+			)
+			(query_nearest_generalized_distance
+				1
+				feature_labels
+				case_values
+				p_parameter
+				feature_weights
+				!queryFeatureAttributeTypeMap
+				(if (= "surprisal_to_prob" dt_parameter) feature_deviations .null )
+				.null ;selection features
+				(if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+				.null ;weight
+				(rand)
+				.null ;radius
+				"precise"
+			)
+		)
+	)
+
+	;find the distances (surprisals) to the closest case for each entity_ids_to_compute amoung all the relevant subtrainees of the hierarchy
+	;returns a list of closest case for each relevant trainee in hierarchy for each entity in entity_ids_to_compute
+	!LocalMinDistanceInHierarchy
+	(let
+		(assoc
+			;pull all the unique 'relevant' trainees for all the entity_ids_to_compute and query among them all for the one nearest case
+			relevant_trainees
+				(values
+					(map (lambda (if (~ [] (current_value)) (trunc (current_value)) [] )) entity_ids_to_compute)
+					.true
+				)
+		)
+
+		(map
+			(lambda (let
+				(assoc
+					case_values (retrieve_from_entity (current_value 1) feature_labels)
+					case_id (if (~ [] (current_value 1)) (last (current_value 1)) (current_value 1))
+					dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+				)
+				(map
+					(lambda
+						;run the query on each relevant trainee
+						(first
+							(if (size (current_value))
+								(call_entity (current_value) "subtrainee_closest_case_query" (assoc
+									filtering_queries filtering_queries
+									case_id case_id
+									feature_labels feature_labels
+									case_values case_values
+									weight_feature weight_feature
+									dt_parameter dt_parameter
+									feature_weights .null
+									feature_deviations .null
+									p_parameter 1
+									is_subtrainee .true
+								))
+
+								(call subtrainee_closest_case_query (assoc
+									feature_weights feature_weights
+									feature_deviations feature_deviations
+								))
+							)
+						)
+					)
+					relevant_trainees
+				)
+			))
+			entity_ids_to_compute
+		)
+	)
+
+	;helper method used by !LocalMinDistanceInHierarchy to run the query (and optionally pull fresh data parameters)
+	;to find the one closest case to the specified case_values of case_id
+	#{read_only .true idempotent .true protected .true}
+	subtrainee_closest_case_query
+	(declare
+		(assoc
+			;flag, if true pulls a fresh data_params_map
+			#{type "boolean"}
+			is_subtrainee .false
+		)
+
+		(if is_subtrainee
+			(let
+				(assoc
+					data_params_map
+						(call !GetDataParameters (assoc
+							feature .null
+							context_features feature_labels
+							weight_feature ".none"
+						))
+				)
+
+				(assign (assoc
+					feature_weights (call !GetFeatureProbabilitiesWithInactivesAsZero)
+					feature_deviations (get data_params_map "featureDeviations")
+					p_parameter (get data_params_map "p")
+				))
+			)
+		)
+
+		(compute_on_contained_entities
+			filtering_queries
+			(query_not_in_entity_list [case_id])
+			(query_nearest_generalized_distance
+				1
+				feature_labels
+				case_values
+				p_parameter
+				feature_weights
+				!queryFeatureAttributeTypeMap
+				(if (= "surprisal" dt_parameter) feature_deviations .null)
+				.null ;selection features
+				dt_parameter
+				.null ;weight
+				(rand)
+				.null ;radius
+				"precise"
+			)
+		)
+	)
+
+	;finds all cases within 'within_distance' for all 'entity_ids' among their relevant trainees
+	!LocalWithinDistanceHierarchy
+	(let
+		(assoc
+			;pull all the unique 'relevant' trainees for all the entity_ids_to_compute and query among them all
+			relevant_trainees
+				(values
+					(map (lambda (if (~ [] (current_value)) (trunc (current_value)) [] )) entity_ids)
+					.true
+				)
+			involved_bare_case_ids (map (lambda (last (current_value))) entity_ids)
+			dt_parameter (if (= "surprisal_to_prob" dt_parameter) "surprisal" 1)
+		)
+
+		(apply "append" (map
+			(lambda
+				;run the query on each relevant trainee
+				(if (size (current_value))
+					;output case ids with their full subtrainee paths
+					(map
+						(lambda (append (current_value 1) (current_value)))
+						(call_entity (current_value) "subtrainee_within_distance_query" (assoc
+							filtering_queries filtering_queries
+							ignore_case_ ignore_case
+							context_features context_features
+							context_values context_values
+							weight_feature weight_feature
+							dt_parameter dt_parameter
+							entity_ids involved_bare_case_ids
+							within_distance within_distance
+							feature_weights .null
+							feature_deviations .null
+							p_parameter 1
+							is_subtrainee .true
+						))
+					)
+
+					(call subtrainee_within_distance_query (assoc
+						feature_weights feature_weights
+						feature_deviations feature_deviations
+						ignore_case ignore_case
+						entity_ids involved_bare_case_ids
+						context_features context_features
+						context_values context_values
+					))
+				)
+			)
+			relevant_trainees
+		))
+	)
+
+
+	;helper method used by !LocalWithinDistanceHierarchy to run the query to find all cases within a specified 'within_distance'
+	;to the specified context_values while ignoring 'entity_ids'
+	#{read_only .true idempotent .true protected .true}
+	subtrainee_within_distance_query
+	(declare
+		(assoc
+			;flag, if true pulls a fresh data_params_map
+			#{type "boolean"}
+			is_subtrainee .false
+		)
+
+		(if is_subtrainee
+			(let
+				(assoc
+					data_params_map
+						(call !GetDataParameters (assoc
+							feature .null
+							context_features context_features
+							weight_feature ".none"
+						))
+				)
+
+				(assign (assoc
+					feature_weights (call !GetFeatureProbabilitiesWithInactivesAsZero)
+					feature_deviations (get data_params_map "featureDeviations")
+					p_parameter (get data_params_map "p")
+				))
+			)
+		)
+
+		(contained_entities
+			filtering_queries
+			(if ignore_case
+				(query_not_in_entity_list (list ignore_case))
+				.null
+			)
+			;find any cases that are within distance_precision_epsilon of the farthest case in the local space,
+			;ignoring the cases that have alraedy been found
+			(query_not_in_entity_list entity_ids)
+			(query_within_generalized_distance
+				within_distance
+				context_features
+				context_values
+				p_parameter
+				feature_weights
+				!queryFeatureAttributeTypeMap
+				(if (= "surprisal" dt_parameter) feature_deviations .null )
+				.null ;selection features
+				dt_parameter
+				.null ;weight
+				(rand)
+				.null ;radius
+				"precise"
+			)
+		)
+	)
 }
