@@ -725,7 +725,13 @@
 						))
 						(call_entity target_trainee "train" (assoc
 							features case_features
-							cases (list (unzip case_map case_features))
+							cases
+								(list
+									(call !ConvertToOutput (assoc
+										features case_features
+										feature_values (unzip case_map case_features)
+									))
+								)
 							session session
 							;allow training on reserved features to preserve all case data
 							allow_training_reserved_features .true
@@ -1451,6 +1457,7 @@
 											(call !ReactDiscriminative (assoc
 												context_features features
 												context_values (retrieve_from_entity (current_value 1) features)
+												skip_encoding .true
 												action_features [".cluster_id"]
 												return_action_values_only .true
 												use_case_weights .true
@@ -1511,6 +1518,7 @@
 										(call !ReactDiscriminative (assoc
 											context_features features
 											context_values (retrieve_from_entity (current_value 1) features)
+											skip_encoding .true
 											action_features [".cluster_id"]
 											return_action_values_only .true
 											use_case_weights .true
@@ -1581,24 +1589,53 @@
 			)
 		)
 
-		;grab all the reduces cases slated for removal from storage
+		;for time series, the derived features (lags, deltas, rates, series indices, etc.) must be moved along with the cases
+		;since they were derived using the entire series, and subtrainees only hold fragments of each series and would otherwise
+		;incorrectly re-derive them when trained
+		(declare (assoc
+			subtrainee_features
+				(if !tsTimeFeature
+					(values
+						(append
+							features
+							(get !tsFeaturesMap "ts_derived_features")
+							;built-in time series features that aren't part of ts_derived_features
+							(filter
+								(lambda (contains_index !featureAttributes (current_value)))
+								[".time_to_horizon" ".synchronous_counter" ".synchronous_counter_lag_1"]
+							)
+						)
+						.true
+					)
+					features
+				)
+		))
+
+		;grab all the reduces cases slated for removal from storage, converting them from their internally encoded
+		;values (e.g., datetimes as epoch numbers) back to input format since both the cluster prediction and
+		;the subtrainee train calls below expect and will encode input-formatted values
 		(declare (assoc
 			reduced_cases_values
-				(map
-					(lambda (retrieve_from_entity [!reducedCasesStorageContainer (current_value 1)] features))
-					(contained_entities !reducedCasesStorageContainer)
-				)
+				(call !ConvertToOutputFromCaseList (assoc
+					case_features subtrainee_features
+					cases
+						(map
+							(lambda (retrieve_from_entity [!reducedCasesStorageContainer (current_value 1)] subtrainee_features))
+							(contained_entities !reducedCasesStorageContainer)
+						)
+				))
 		))
 
 		;train subtrainees
 		(call !TrainSubtraineeClusterIndices (assoc
+			features subtrainee_features
 			cases reduced_cases_values
 			;predict clusters for all cases in (contained_entities !reducedCasesStorageContainer)
 			predicted_clusters
 				||(map
 					(lambda (first
 						(call !ReactDiscriminative (assoc
-							context_features features
+							context_features subtrainee_features
 							context_values (current_value 1)
 							action_features [".cluster_id"]
 							return_action_values_only .true
@@ -1655,17 +1692,21 @@
 	hierarchy_contained_entities_query
 	(append
 		(contained_entities query)
-		(apply "append"
-			(filter (map
-				(lambda (let
-					(assoc subtrainee_path [!traineeContainer (current_value 2)] )
-					(filter (map
-						(lambda (if (current_value) (append subtrainee_path (current_value))))
-						(call_entity subtrainee_path "hierarchy_contained_entities_query" (assoc query query))
+		;leaf trainees have no subtrainees to query
+		(if (size !autoHierarchyIds)
+			(apply "append"
+				(filter (map
+					(lambda (let
+						(assoc subtrainee_path [!traineeContainer (current_value 2)] )
+						(filter (map
+							(lambda (if (current_value) (append subtrainee_path (current_value))))
+							(call_entity subtrainee_path "hierarchy_contained_entities_query" (assoc query query))
+						))
 					))
+					!autoHierarchyIds
 				))
-				!autoHierarchyIds
-			))
+			)
+			[]
 		)
 	)
 
@@ -2163,20 +2204,24 @@
 			combined_influences_map
 				(append
 					;combine all the subtrainee cases and influences into one assoc where the indices are pair of [subtrainee_id case_id]
-					(apply "append" (values
-						(map
-							(lambda (let
-								(assoc sub_id (concat !traineeId "_sub" (current_index 1)) )
+					;only when there are relevant subtrainees, otherwise there are no subtrainee cases to add
+					(if (size relevant_cluster_cases_map)
+						(apply "append" (values
+							(map
+								(lambda (let
+									(assoc sub_id (concat !traineeId "_sub" (current_index 1)) )
 
-								;change the assoc indices to be a pair such that the assoc is now [subtrainee_id case_id] -> influence weight
-								(zip
-									(map (lambda (append !traineeContainer sub_id (current_value )) ) (indices (current_value)))
-									(values (current_value))
-								)
-							))
-							relevant_cluster_cases_map
-						)
-					))
+									;change the assoc indices to be a pair such that the assoc is now [subtrainee_id case_id] -> influence weight
+									(zip
+										(map (lambda (append !traineeContainer sub_id (current_value )) ) (indices (current_value)))
+										(values (current_value))
+									)
+								))
+								relevant_cluster_cases_map
+							)
+						))
+						{}
+					)
 
 					;local cases
 					@(target .true "!LeafNodeQueryInfluentialCases")

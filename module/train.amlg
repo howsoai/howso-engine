@@ -23,8 +23,8 @@
 			session .null
 			;name of series to pull features and case values from internal series storage.  If specified, trains on all cases that are
 			;	stored in the internal series store for the specified series and session. The trained feature set is the combined features from storage
-			;	and the passed in features.  If input_cases is of length one, the value(s) of this case are appended to all cases in the series.
-			;	If input_cases is the same length as the series, the value of each case in input_cases is applied in order to each of the cases in the
+			;	and the passed in features.  If cases is of length one, the value(s) of this case are appended to all cases in the series.
+			;	If cases is the same length as the series, the value of each case in cases is applied in order to each of the cases in the
 			;	series.
 			#{type "string"}
 			series .null
@@ -158,6 +158,19 @@
 				derived_features (get !tsFeaturesMap "ts_derived_features")
 			))
 		)
+
+		;flag set when time series cases are being trained along with their already-derived built-in series progress features,
+		;e.g., when a parent trainee in a hierarchy moves cases into its subtrainees. since those values were derived using the
+		;entire series, they must be preserved as-is and not re-derived from the partial series stored in this trainee
+		(declare (assoc
+			ts_features_provided
+				(and
+					!tsTimeFeature
+					allow_training_reserved_features
+					(contains_value features ".series_index")
+					(contains_value features ".reverse_series_index")
+				)
+		))
 
 		;unsubstitute nominal feature values if necessary
 		(if
@@ -343,6 +356,12 @@
 			weight_feature_index (get (zip features (indices features)) accumulate_weight_feature)
 			;trained count that's updated immediatelly as cases are trained during ablation
 			ablation_trained_instance_count num_cases
+			input_cases .null
+			;for time series with hierarchy, map of original case index -> encoded case values (including all derived features)
+			;of cases that were ablated, so that they can be trained into subtrainees with their derived values as-is
+			ablated_ts_cases_map {}
+			;list of features corresponding to the values in ablated_ts_cases_map
+			ablated_ts_features .null
 		))
 
 		(if (or !autoAnalyzeEnabled skip_ablation)
@@ -384,6 +403,11 @@
 					)
 				)
 			)
+		)
+
+		;keep the cases as passed in, since time series ablation modifies 'cases' in place
+		(if (and !tsTimeFeature !autoHierarchyEnabled !autoAblationEnabled)
+			(assign (assoc input_cases cases))
 		)
 
 		;iterate over the input cases and create them, only returning case ids for cases that were able to be created
@@ -446,14 +470,16 @@
 		;auto populate derived features if necessary
 		(if (and
 				(size derived_features)
-				;either non-time series or ablation was skipped and thus features were not derived yet
-				(or skip_ablation (= .null !tsTimeFeature) )
+				;either non-time series or ablation was skipped and thus features were not derived yet,
+				;or time series features were provided and time series ablation did not derive anything
+				(or skip_ablation (= .null !tsTimeFeature) ts_features_provided)
 			)
 			(call !DeriveTrainFeatures (assoc
 				features features
 				;keep and derive only those features that are not in the features list
 				derived_features (filter (lambda (not (contains_value features (current_value)))) derived_features)
 				case_ids new_case_ids
+				skip_series_progress_features ts_features_provided
 			))
 		)
 
@@ -500,12 +526,11 @@
 		;update num_cases after training
 		(assign (assoc num_cases (call !GetNumTrainingCases) ))
 
-		;if hierarchy and auto ablation are enabled for time series, 'cases' will have an extra '.original_index' feature appended
-		;at the end during ts ablation process, so remove that here for proper reduction and training into subtrainees
+		;if hierarchy and auto ablation are enabled for time series, the ts ablation process modifies 'cases' in place by
+		;appending an '.original_index' feature, regrouping the cases by series and encoding them, while 'ablated_indices_list'
+		;refers to the original case indices. restore the cases as they were passed in for proper reduction and training into subtrainees
 		(if (and !tsTimeFeature !autoHierarchyEnabled !autoAblationEnabled)
-			(assign (assoc
-				cases (map (lambda (trunc (current_value))) cases)
-			))
+			(assign (assoc cases input_cases))
 		)
 
 		;check if hierarchy is enabled and there are now enough cases to activate reduction and enable hierarchy
@@ -531,11 +556,28 @@
 
 		;if hierarchy and ablation are enabled, ablated cases are trained into subtrainees
 		(if	(and !autoHierarchyEnabled (size ablated_indices_list) (not !autoHierarchyDepthReached))
-			;only keep the ablated cases and only those predicted_clusters matching the ablated cases
-			(call !TrainSubtraineeClusterIndices (assoc
-				cases (keep cases ablated_indices_list)
-				predicted_clusters (keep predicted_clusters ablated_indices_list)
-			))
+			(if (size ablated_ts_cases_map)
+				;time series: train the ablated cases along with all of their derived features, converted back from their encoded
+				;values to input format since subtrainee train will encode them
+				(let
+					(assoc ablated_indices (sort (values ablated_indices_list .true)) )
+					(call !TrainSubtraineeClusterIndices (assoc
+						features ablated_ts_features
+						cases
+							(call !ConvertToOutputFromCaseList (assoc
+								case_features ablated_ts_features
+								cases (unzip ablated_ts_cases_map ablated_indices)
+							))
+						predicted_clusters (unzip predicted_clusters ablated_indices)
+					))
+				)
+
+				;only keep the ablated cases and only those predicted_clusters matching the ablated cases
+				(call !TrainSubtraineeClusterIndices (assoc
+					cases (keep cases ablated_indices_list)
+					predicted_clusters (keep predicted_clusters ablated_indices_list)
+				))
+			)
 		)
 
 		(accum_to_entities (assoc !revision 1))
@@ -696,7 +738,8 @@
 		(call !TrainCasesWithoutAblation)
 
 		;time feature exists, do ablation on time series by deriving one series at a time and then ablating those cases prior to training
-		!tsTimeFeature
+		;unless the time series features were already derived and provided, in which case they are ablated as regular cases below
+		(and !tsTimeFeature (not ts_features_provided))
 		(call !TrainTimeSeriesAblation)
 
 		;else ablating cases during training
@@ -1099,6 +1142,25 @@
 				)
 			ablation_trained_instance_count (size indices_to_train)
 		))
+
+		;time series ablation with hierarchy: keep the ablated cases along with all their derived features since those were
+		;derived using the entire series and need to be trained into subtrainees as-is instead of being re-derived there
+		(if (and ts_ablated_indices_map !autoHierarchyEnabled)
+			(let
+				(assoc ablated_batch_indices (remove (indices cases) indices_to_train) )
+				(accum (assoc
+					ablated_ts_cases_map
+						(zip
+							(map
+								(lambda (get ts_ablated_indices_map (+ input_case_index (current_value))))
+								ablated_batch_indices
+							)
+							(unzip cases ablated_batch_indices)
+						)
+				))
+				(assign (assoc ablated_ts_features features ))
+			)
+		)
 
 		;need to compute features for these new cases
 		(declare (assoc
