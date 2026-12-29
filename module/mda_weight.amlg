@@ -42,30 +42,21 @@
 
 			;returns an assoc of case id -> influence weight of the local cases of the case for query_context_features.
 			;The time-series filter is built from all of the case's values, and the dependent and fanout queries for all
-			;the features being predicted, so they are built per case and passed in
+			;the features being predicted, so they are built per case and passed in.
+			;Inlines !QueryInfluentialCasesBody, whose constant parameters are declared outside of the loop over the cases
 			query_local_cases_map
-				(lambda (call !QueryInfluentialCases (assoc
-					context_features query_context_features
-					context_values (unzip case_values_map query_context_features)
-					data_params_map data_params_map
-					k_parameter k_parameter
-					p_parameter p_parameter
-					dt_parameter dt_parameter
-					feature_weights query_feature_weights
-					feature_deviations (get data_params_map "featureDeviations")
-					skip_dynamic_deviations .true
-					valid_weight_feature valid_weight_feature
-					weight_feature weight_feature
-					ignore_case case_id
-					focal_case focal_case
-					user_specified_constraints_query context_condition_filter_query
-					custom_extra_filtering_queries
-						(append time_series_filter_query (or dependent_queries_list []) (or fanout_features_queries []))
-					skip_time_series_filter .true
-					tie_break_random_seed .null
-					output_map .true
-					has_hierarchy has_hierarchy
-				)))
+				(lambda (let
+					(assoc
+						context_features query_context_features
+						context_values (unzip case_values_map query_context_features)
+						feature_weights query_feature_weights
+						ignore_case case_id
+						custom_extra_filtering_queries
+							(append time_series_filter_query (or dependent_queries_list []) (or fanout_features_queries []))
+						react_time_series_filter_queries []
+					)
+					@(target .true "!QueryInfluentialCasesBody")
+				))
 		))
 
 		(if (and estimating_residual_lower_bound (size custom_mda_map))
@@ -86,225 +77,252 @@
 		;iterate over each case and accumulate residuals for all the feature(s)
 		(assign (assoc
 			case_residuals_lists
-				||(map
-					(lambda (let
-						(assoc
-							;assoc of all features to their residual values
-							feature_residual_map (assoc)
-							local_cases_map (assoc)
-							case_id (current_value 1)
-							;map of feature -> value for all the case values
-							case_values_map (zip case_features (retrieve_from_entity (current_value 1) case_features) )
-							time_series_filter_query (list)
-							dependent_queries_list .null
-							fanout_features_queries .null
-						)
+				(let
+					(assoc
+						;constant parameters of the !QueryInfluentialCasesBody inlined by query_local_cases_map, as well as the
+						;variables of the same name that the loop below reads: these must keep their values in this scope as they were passed in
+						context_features context_features
+						filter_fanout_values filter_fanout_values
+						data_params_map data_params_map
+						k_parameter k_parameter
+						p_parameter p_parameter
+						dt_parameter dt_parameter
+						feature_deviations (get data_params_map "featureDeviations")
+						skip_dynamic_deviations .true
+						valid_weight_feature valid_weight_feature
+						weight_feature weight_feature
+						focal_case focal_case
+						user_specified_constraints_query context_condition_filter_query
+						skip_time_series_filter .true
+						tie_break_random_seed .null
+						output_map .true
+						has_hierarchy has_hierarchy
+					)
+					;and the rest of its parameters
+					(declare @(target .true "!QueryInfluentialCasesParameters"))
 
-						(if !tsTimeFeature
-							(if (contains_index case_values_map !tsTimeFeature)
-								(assign (assoc
-									time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery (assoc context_map case_values_map))
-								))
+					||(map
+						(lambda (let
+							(assoc
+								;assoc of all features to their residual values
+								feature_residual_map (assoc)
+								local_cases_map (assoc)
+								case_id (current_value 1)
+								;map of feature -> value for all the case values
+								case_values_map (zip case_features (retrieve_from_entity (current_value 1) case_features) )
+								time_series_filter_query (list)
+								dependent_queries_list .null
+								fanout_features_queries .null
 							)
-						)
 
-						;see comment where 'single_query_per_case' is defined above.
-						;all features are also context features, so only the one query is needed.
-						(if single_query_per_case
-							(seq
-								(if (and !hasDependentFeatures (size (keep !dependentFeatureMap context_features)) )
+							(if !tsTimeFeature
+								(if (contains_index case_values_map !tsTimeFeature)
 									(assign (assoc
-										dependent_queries_list
-											;if any of the features being predicted are dependent to any of the contexts, then
-											;append all the dependencies together for the query
-											(apply "append" (map
-												(lambda
-													(call !ComputeDependentQueries (assoc
-														context_features context_features
-														context_values (unzip case_values_map context_features)
-														action_feature (current_value 1)
-													))
-												)
-												;just the features to be predicted that have dependencies defined
-												(indices (keep !dependentFeatureMap context_features))
-											))
+										time_series_filter_query (call !ComputeTimeSeriesFilterFutureCasesQuery (assoc context_map case_values_map))
 									))
 								)
+							)
 
-								(if filter_fanout_values
-									(assign (assoc
-										fanout_features_queries
-											(call !ConstructFanoutFeaturesQueries (assoc
-												predicting_features features
-												case_id case_id
-											))
-									))
-								)
-
-								(assign (assoc
-									local_cases_map
-										(call query_local_cases_map (assoc
-											query_context_features context_features
-											query_feature_weights (get data_params_map "featureWeights")
+							;see comment where 'single_query_per_case' is defined above.
+							;all features are also context features, so only the one query is needed.
+							(if single_query_per_case
+								(seq
+									(if (and !hasDependentFeatures (size (keep !dependentFeatureMap context_features)) )
+										(assign (assoc
+											dependent_queries_list
+												;if any of the features being predicted are dependent to any of the contexts, then
+												;append all the dependencies together for the query
+												(apply "append" (map
+													(lambda
+														(call !ComputeDependentQueries (assoc
+															context_features context_features
+															context_values (unzip case_values_map context_features)
+															action_feature (current_value 1)
+														))
+													)
+													;just the features to be predicted that have dependencies defined
+													(indices (keep !dependentFeatureMap context_features))
+												))
 										))
-								))
+									)
 
-								(declare (assoc
-									local_case_ids (indices local_cases_map)
+									(if filter_fanout_values
+										(assign (assoc
+											fanout_features_queries
+												(call !ConstructFanoutFeaturesQueries (assoc
+													predicting_features features
+													case_id case_id
+												))
+										))
+									)
 
-									;cache all the local cases' feature values, as a list of feature-value assocs
-									local_cases_values
-										(unzip
-											(compute_on_contained_entities
-												(query_in_entity_list local_case_ids)
-												query_all_features
+									(assign (assoc
+										local_cases_map
+											(call query_local_cases_map (assoc
+												query_context_features context_features
+												query_feature_weights (get data_params_map "featureWeights")
+											))
+									))
+
+									(declare (assoc
+										local_case_ids (indices local_cases_map)
+										;shared by every feature predicted from this local data
+										local_case_weights (values local_cases_map)
+
+										;cache all the local cases' feature values, as a list of feature-value assocs
+										local_cases_values
+											(unzip
+												(compute_on_contained_entities
+													(query_in_entity_list local_case_ids)
+													query_all_features
+												)
+												local_case_ids
 											)
-											local_case_ids
-										)
-								))
+									))
 
+									(map
+										(lambda
+											(call !InterpolateAndComputeDiffToCase (assoc
+												feature (current_value 1)
+												feature_is_dependent (contains_index !dependentFeatureMap (current_value 1))
+												case_feature_value (get case_values_map (current_value 1))
+												feature_is_nominal (contains_index !nominalsMap (current_value 1))
+												categorical_action_probabilities_map (assoc)
+												feature_is_edit_distance (contains_index !editDistanceFeatureTypesMap (current_value 1))
+												feature_is_non_string_edit_distance
+													(and
+														(contains_index !editDistanceFeatureTypesMap (current_value 1))
+														(!= "string_mixable" (get !editDistanceFeatureTypesMap (current_value 1)))
+													)
+												feature_has_continuous_nulls
+													(and
+														(not (contains_index !nominalsMap (current_value 1)))
+														(!= .false (get !featureNullRatiosMap [(current_value 2) "has_nulls"]))
+													)
+
+
+												output_categorical_action_probabilities .true
+
+												candidate_cases_lists
+													;create the feature-specific candidate_cases_lists tuple for intepolation
+													(if (!= .null local_cases_map)
+														(list
+															local_case_ids
+															local_case_weights
+															;get each cases' feature value, (current_value 3) is the feature
+															(map (lambda (get (current_value) (current_value 3))) local_cases_values)
+														)
+													)
+											))
+										)
+										features
+									)
+								)
+
+								;else query for and compute a residual value for each feature
 								(map
-									(lambda
-										(call !InterpolateAndComputeDiffToCase (assoc
+									(lambda (let
+										(assoc
 											feature (current_value 1)
 											feature_is_dependent (contains_index !dependentFeatureMap (current_value 1))
 											case_feature_value (get case_values_map (current_value 1))
 											feature_is_nominal (contains_index !nominalsMap (current_value 1))
 											categorical_action_probabilities_map (assoc)
 											feature_is_edit_distance (contains_index !editDistanceFeatureTypesMap (current_value 1))
-											feature_is_non_string_edit_distance
-												(and
-													(contains_index !editDistanceFeatureTypesMap (current_value 1))
-													(!= "string_mixable" (get !editDistanceFeatureTypesMap (current_value 1)))
-												)
+											feature_is_non_string_edit_distance .false
 											feature_has_continuous_nulls
 												(and
 													(not (contains_index !nominalsMap (current_value 1)))
 													(!= .false (get !featureNullRatiosMap [(current_value 2) "has_nulls"]))
 												)
+										)
+										(if (and feature_is_edit_distance (!= "string_mixable" (get !editDistanceFeatureTypesMap feature)) )
+											(assign (assoc feature_is_non_string_edit_distance .true))
+										)
 
+										;see comment where 'single_query_per_case' is defined above.
+										;there must be one query for each action feature where it alone is added to the contexts.
+										(assign (assoc
+											local_cases_map
+												(let
+													(assoc
+														query_context_features
+															;context features + feature being predicted
+															(values
+																(append
+																	(if (contains_index features_for_derivation_map feature)
+																		;if this feature should be derived, need to hold out the features that will be used to derive it
+																		(filter
+																			(lambda (or
+																				(not (contains_value (get features_for_derivation_map feature) (current_value)))
+																				(!= feature (get !derivedFeaturesMap (current_value)))
+																				(contains_value (get !tsFeaturesMap "lag_features") (current_value))
+																			))
+																			context_features
+																		)
 
+																		context_features
+																	)
+																	feature
+																)
+																.true
+															)
+														feature_weights
+															(if per_feature_weights
+																(get data_params_map ["featureProbabilitiesMap" feature])
+																(get data_params_map "featureWeights")
+															)
+													)
+
+													(if feature_is_dependent
+														(assign (assoc
+															dependent_queries_list
+																(call !ComputeDependentQueries (assoc
+																	context_features query_context_features
+																	context_values (unzip case_values_map query_context_features)
+																	action_feature feature
+																))
+														))
+													)
+
+													(if filter_fanout_values
+														(assign (assoc
+															fanout_features_queries
+																(call !ConstructFanoutFeaturesQueries (assoc
+																	predicting_features features
+																	case_id case_id
+																))
+														))
+													)
+
+													(call query_local_cases_map (assoc
+														query_context_features query_context_features
+														query_feature_weights feature_weights
+													))
+												)
+										))
+
+										(call !InterpolateAndComputeDiffToCase (assoc
 											output_categorical_action_probabilities .true
-
 											candidate_cases_lists
 												;create the feature-specific candidate_cases_lists tuple for intepolation
 												(if (!= .null local_cases_map)
 													(list
-														local_case_ids
+														(indices local_cases_map)
 														(values local_cases_map)
-														;get each cases' feature value, (current_value 3) is the feature
-														(map (lambda (get (current_value) (current_value 3))) local_cases_values)
+														(map (lambda (retrieve_from_entity (current_value) feature)) (indices local_cases_map))
 													)
 												)
 										))
-									)
+									))
 									features
 								)
-							)
-
-							;else query for and compute a residual value for each feature
-							(map
-								(lambda (let
-									(assoc
-										feature (current_value 1)
-										feature_is_dependent (contains_index !dependentFeatureMap (current_value 1))
-										case_feature_value (get case_values_map (current_value 1))
-										feature_is_nominal (contains_index !nominalsMap (current_value 1))
-										categorical_action_probabilities_map (assoc)
-										feature_is_edit_distance (contains_index !editDistanceFeatureTypesMap (current_value 1))
-										feature_is_non_string_edit_distance .false
-										feature_has_continuous_nulls
-											(and
-												(not (contains_index !nominalsMap (current_value 1)))
-												(!= .false (get !featureNullRatiosMap [(current_value 2) "has_nulls"]))
-											)
-									)
-									(if (and feature_is_edit_distance (!= "string_mixable" (get !editDistanceFeatureTypesMap feature)) )
-										(assign (assoc feature_is_non_string_edit_distance .true))
-									)
-
-									;see comment where 'single_query_per_case' is defined above.
-									;there must be one query for each action feature where it alone is added to the contexts.
-									(assign (assoc
-										local_cases_map
-											(let
-												(assoc
-													query_context_features
-														;context features + feature being predicted
-														(values
-															(append
-																(if (contains_index features_for_derivation_map feature)
-																	;if this feature should be derived, need to hold out the features that will be used to derive it
-																	(filter
-																		(lambda (or
-																			(not (contains_value (get features_for_derivation_map feature) (current_value)))
-																			(!= feature (get !derivedFeaturesMap (current_value)))
-																			(contains_value (get !tsFeaturesMap "lag_features") (current_value))
-																		))
-																		context_features
-																	)
-
-																	context_features
-																)
-																feature
-															)
-															.true
-														)
-													feature_weights
-														(if per_feature_weights
-															(get data_params_map ["featureProbabilitiesMap" feature])
-															(get data_params_map "featureWeights")
-														)
-												)
-
-												(if feature_is_dependent
-													(assign (assoc
-														dependent_queries_list
-															(call !ComputeDependentQueries (assoc
-																context_features query_context_features
-																context_values (unzip case_values_map query_context_features)
-																action_feature feature
-															))
-													))
-												)
-
-												(if filter_fanout_values
-													(assign (assoc
-														fanout_features_queries
-															(call !ConstructFanoutFeaturesQueries (assoc
-																predicting_features features
-																case_id case_id
-															))
-													))
-												)
-
-												(call query_local_cases_map (assoc
-													query_context_features query_context_features
-													query_feature_weights feature_weights
-												))
-											)
-									))
-
-									(call !InterpolateAndComputeDiffToCase (assoc
-										output_categorical_action_probabilities .true
-										candidate_cases_lists
-											;create the feature-specific candidate_cases_lists tuple for intepolation
-											(if (!= .null local_cases_map)
-												(list
-													(indices local_cases_map)
-													(values local_cases_map)
-													(map (lambda (retrieve_from_entity (current_value) feature)) (indices local_cases_map))
-												)
-											)
-									))
-								))
-								features
-							)
-						) ;if single_query_per_case
-					))
-					(if (and per_feature_weights (< num_test_cases (size case_ids)) )
-						(rand case_ids num_test_cases .true)
-						case_ids
+							) ;if single_query_per_case
+						))
+						(if (and per_feature_weights (< num_test_cases (size case_ids)) )
+							(rand case_ids num_test_cases .true)
+							case_ids
+						)
 					)
 				)
 		))

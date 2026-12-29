@@ -670,188 +670,211 @@
 		;iterate over each case and accumulate residuals for all the feature(s)
 		(assign (assoc
 			case_residuals_lists
-				||(map
-					(lambda (let
-						(assoc
-							case_id (current_value 1)
-							;map of feature -> value for all the case values
-							case_values_map (zip case_features (retrieve_from_entity (current_value 1) case_features) )
-							feature_weights (get data_params_map "featureWeights")
-							context_features context_features
-							dependent_queries_list .null
-							fanout_features_queries .null
-						)
+				(let
+					(assoc
+						;constant parameters of the !QueryInfluentialCasesBody inlined for each case, as well as the variables
+						;of the same name that the loop below reads: these must keep their values instead of the defaults
+						context_features context_features
+						filter_fanout_values filter_fanout_values
+						data_params_map data_params_map
+						k_parameter k_parameter
+						p_parameter p_parameter
+						dt_parameter dt_parameter
+						feature_deviations feature_deviations
+						;dynamic deviations are applied for each case
+						skip_dynamic_deviations .true
+						valid_weight_feature valid_weight_feature
+						weight_feature weight_feature
+						focal_case focal_case
+						user_specified_constraints_query context_condition_filter_query
+						tie_break_random_seed .null
+						output_map .true
+						has_hierarchy has_hierarchy
+					)
+					;and the rest of its parameters
+					(declare @(target .true "!QueryInfluentialCasesParameters"))
 
-						(if (= 0 (mod (+ total_samples (current_index)) progress_update_size))
-							(if (<= num_progress_updates max_progress_updates)
-								(if (not internal) (call !ProgressLockAndUpdate) )
+					||(map
+						(lambda (let
+							(assoc
+								case_id (current_value 1)
+								;map of feature -> value for all the case values
+								case_values_map (zip case_features (retrieve_from_entity (current_value 1) case_features) )
+								feature_weights (get data_params_map "featureWeights")
+								;assigned by !UseDynamicDeviationsAndWeights, so it must not be shared between cases
+								feature_deviations feature_deviations
+								context_features context_features
+								dependent_queries_list .null
+								fanout_features_queries .null
 							)
-						)
 
-						(if !tsTimeFeature
-							(assign (assoc
-								context_features
-									(call !FilterContextsBySeriesIndex (assoc
-										all_context_features original_context_features
-										series_index (get case_values_map ".series_index")
-									))
-							))
-						)
+							(if (= 0 (mod (+ total_samples (current_index)) progress_update_size))
+								(if (<= num_progress_updates max_progress_updates)
+									(if (not internal) (call !ProgressLockAndUpdate) )
+								)
+							)
 
-						(declare (assoc
-							;filter out a random number of context features
-							react_context_features
-								(rand
+							(if !tsTimeFeature
+								(assign (assoc
 									context_features
-									;number of features to enable is probabilistically weighted
-									(if (and !tsTimeFeature (!= (size context_features) num_features))
-										(rand
-											(call !ComputeNumEnabledFeaturesProbabilitiesMap (assoc num_features (size context_features) ))
+										(call !FilterContextsBySeriesIndex (assoc
+											all_context_features original_context_features
+											series_index (get case_values_map ".series_index")
+										))
+								))
+							)
+
+							(declare (assoc
+								;filter out a random number of context features
+								react_context_features
+									(rand
+										context_features
+										;number of features to enable is probabilistically weighted
+										(if (and !tsTimeFeature (!= (size context_features) num_features))
+											(rand
+												(call !ComputeNumEnabledFeaturesProbabilitiesMap (assoc num_features (size context_features) ))
+											)
+
+											(rand enabled_num_features_probability_map)
 										)
-
-										(rand enabled_num_features_probability_map)
+										;unique random features (not with replacement)
+										.true
 									)
-									;unique random features (not with replacement)
-									.true
-								)
 
-							;assoc of all removed features to their residual values
-							removed_features_map
-								(if target_residual_feature
-									(zip (list target_residual_feature))
+								;assoc of all removed features to their residual values
+								removed_features_map
+									(if target_residual_feature
+										(zip (list target_residual_feature))
 
-									;filter the action features to be those that are not context features, feature/context_features params may overlap
-									(remove all_features_map react_context_features)
-								)
-						))
-
-						;use dynamic deviations subtrainee if present
-						(if (get data_params_map "subtraineeName")
-							(call !UseDynamicDeviationsAndWeights (assoc
-								context_features react_context_features
-								context_values (unzip case_values_map react_context_features)
-								data_params_map data_params_map
+										;filter the action features to be those that are not context features, feature/context_features params may overlap
+										(remove all_features_map react_context_features)
+									)
 							))
-						)
 
-						(if (and !hasDependentFeatures (size (keep !dependentFeatureMap (indices removed_features_map))) )
-							(assign (assoc
-								dependent_queries_list
-									;if any of the features being predicted are dependent to any of the contexts, then
-									;append all the dependencies together for the query
-									(apply "append" (map
-										(lambda
-											(call !ComputeDependentQueries (assoc
+							;use dynamic deviations subtrainee if present
+							(if (get data_params_map "subtraineeName")
+								(call !UseDynamicDeviationsAndWeights (assoc
+									context_features react_context_features
+									context_values (unzip case_values_map react_context_features)
+									data_params_map data_params_map
+								))
+							)
+
+							(if (and !hasDependentFeatures (size (keep !dependentFeatureMap (indices removed_features_map))) )
+								(assign (assoc
+									dependent_queries_list
+										;if any of the features being predicted are dependent to any of the contexts, then
+										;append all the dependencies together for the query
+										(apply "append" (map
+											(lambda
+												(call !ComputeDependentQueries (assoc
+													context_features react_context_features
+													context_values (unzip case_values_map react_context_features)
+													action_feature (current_value 1)
+												))
+											)
+											;just the features to be predicted that have dependencies defined
+											(indices (keep !dependentFeatureMap (indices removed_features_map)))
+										))
+								))
+							)
+
+							(if filter_fanout_values
+								(assign (assoc
+									fanout_features_queries
+										(call !ConstructFanoutFeaturesQueries (assoc
+											predicting_features (indices removed_features_map)
+											case_id case_id
+										))
+								))
+							)
+
+							(declare (assoc
+								local_cases_map
+									(if (size react_context_features)
+										;compute the local data around the case using the robust set of react_context_features
+										;all of the removed features are predicted from this local data, so their dependent and fanout
+										;queries are built above and passed in
+										;inline !QueryInfluentialCasesBody, its constant parameters are declared outside of the loop
+										(let
+											(assoc
 												context_features react_context_features
 												context_values (unzip case_values_map react_context_features)
-												action_feature (current_value 1)
-											))
+												ignore_case case_id
+												custom_extra_filtering_queries (append (or dependent_queries_list []) (or fanout_features_queries []))
+												react_time_series_filter_queries []
+											)
+											@(target .true "!QueryInfluentialCasesBody")
 										)
-										;just the features to be predicted that have dependencies defined
-										(indices (keep !dependentFeatureMap (indices removed_features_map)))
-									))
+
+										;empty context set, so use global expected values for all features, set local_cases_map to null
+										.null
+									)
 							))
-						)
 
-						(if filter_fanout_values
-							(assign (assoc
-								fanout_features_queries
-									(call !ConstructFanoutFeaturesQueries (assoc
-										predicting_features (indices removed_features_map)
-										case_id case_id
-									))
+							;shared by every feature predicted from this local data, used by !ComputeFeatureDiff
+							(declare (assoc
+								local_case_ids (indices local_cases_map)
+								local_case_weights (values local_cases_map)
 							))
-						)
 
-						(declare (assoc
-							local_cases_map
-								(if (size react_context_features)
-									;compute the local data around the case using the robust set of react_context_features
-									;all of the removed features are predicted from this local data, so their dependent and fanout
-									;queries are built above and passed in
-									(call !QueryInfluentialCases (assoc
-										context_features react_context_features
-										context_values (unzip case_values_map react_context_features)
-										data_params_map data_params_map
-										k_parameter k_parameter
-										p_parameter p_parameter
-										dt_parameter dt_parameter
-										feature_weights feature_weights
-										feature_deviations feature_deviations
-										;dynamic deviations are applied above
-										skip_dynamic_deviations .true
-										valid_weight_feature valid_weight_feature
-										weight_feature weight_feature
-										ignore_case case_id
-										focal_case focal_case
-										user_specified_constraints_query context_condition_filter_query
-										custom_extra_filtering_queries (append (or dependent_queries_list []) (or fanout_features_queries []))
-										tie_break_random_seed .null
-										output_map .true
-										has_hierarchy has_hierarchy
+							(if estimating_residual_lower_bound
+								(let
+									(assoc
+										with_features_map
+											(map
+												;reference the code in !ComputeFeatureDiff
+												@(target .true "!ComputeFeatureDiff")
+												(remove all_features_map (indices removed_features_map))
+											)
+									)
+
+									;create a map of removed feature -> residual value for each removed feature
+									(assign (assoc
+										removed_features_map
+											(map
+												;reference the code in !ComputeFeatureDiff
+												@(target .true "!ComputeFeatureDiff")
+												removed_features_map
+											)
 									))
 
-									;empty context set, so use global expected values for all features, set local_cases_map to null
-									.null
-								)
-						))
-
-						(if estimating_residual_lower_bound
-							(let
-								(assoc
-									with_features_map
-										(map
-											;reference the code in !ComputeFeatureDiff
-											@(target .true "!ComputeFeatureDiff")
-											(remove all_features_map (indices removed_features_map))
-										)
+									;output a list of pairs of [ with diff ] : if feature was used in contexts 'with' is .true
+									;and .false if it was removed from contexts, and 'diff' is the computed diff
+									(map
+										(lambda [
+											(contains_index with_features_map (current_value 1) )
+											(if (contains_index with_features_map (current_value 1) )
+												(get with_features_map (current_value 1))
+												(get removed_features_map (current_value 1))
+											)
+										])
+										features
+									)
 								)
 
-								;create a map of removed feature -> residual value for each removed feature
-								(assign (assoc
-									removed_features_map
+								;return the computed value for this one feature as a list
+								(if target_residual_feature
+									(values (map
+										;reference the code in !ComputeFeatureDiff
+										@(target .true "!ComputeFeatureDiff")
+										removed_features_map
+									))
+
+									;else output list of: residual value for each removed feature and null for each feature used as a context
+									(unzip
 										(map
 											;reference the code in !ComputeFeatureDiff
 											@(target .true "!ComputeFeatureDiff")
 											removed_features_map
 										)
-								))
-
-								;output a list of pairs of [ with diff ] : if feature was used in contexts 'with' is .true
-								;and .false if it was removed from contexts, and 'diff' is the computed diff
-								(map
-									(lambda [
-										(contains_index with_features_map (current_value 1) )
-										(if (contains_index with_features_map (current_value 1) )
-											(get with_features_map (current_value 1))
-											(get removed_features_map (current_value 1))
-										)
-									])
-									features
-								)
-							)
-
-							;return the computed value for this one feature as a list
-							(if target_residual_feature
-								(values (map
-									;reference the code in !ComputeFeatureDiff
-									@(target .true "!ComputeFeatureDiff")
-									removed_features_map
-								))
-
-								;else output list of: residual value for each removed feature and null for each feature used as a context
-								(unzip
-									(map
-										;reference the code in !ComputeFeatureDiff
-										@(target .true "!ComputeFeatureDiff")
-										removed_features_map
+										features
 									)
-									features
 								)
 							)
-						)
-					))
-					case_ids
+						))
+						case_ids
+					)
 				)
 		))
 
@@ -923,10 +946,10 @@
 				;create the feature-specific candidate_cases_lists tuple for interpolation
 				(if (!= .null local_cases_map)
 					(list
-						(indices local_cases_map)
-						(values local_cases_map)
+						local_case_ids
+						local_case_weights
 						;(current_index 3) is feature
-						(map (lambda (retrieve_from_entity (current_value) (current_index 3))) (indices local_cases_map))
+						(map (lambda (retrieve_from_entity (current_value) (current_index 3))) local_case_ids)
 					)
 				)
 		))
@@ -989,76 +1012,92 @@
 
 							;else compute residuals for feature, evaluating cases in parallel
 							;all variables assigned per case must be scoped to this per-case let
-							||(map
-								(lambda (let
-									(assoc
-										local_cases_map (assoc)
-										case_id (current_value 1)
-										case_values_map (zip needed_features (retrieve_from_entity (current_value 1) needed_features))
-										categorical_action_probabilities_map (assoc)
-										react_context_features react_context_features
-										feature_deviations feature_deviations
-										feature_weights feature_weights
-									)
+							(let
+								(assoc
+									;constant parameters of the !QueryInfluentialCasesBody inlined for each case, as well as the variables
+									;of the same name that the loop below reads: these must keep their values instead of the defaults
+									action_feature feature
+									data_params_map data_params_map
+									k_parameter k_parameter
+									p_parameter p_parameter
+									dt_parameter dt_parameter
+									feature_weights feature_weights
+									feature_deviations feature_deviations
+									;dynamic deviations are applied for each case
+									skip_dynamic_deviations .true
+									valid_weight_feature valid_weight_feature
+									weight_feature weight_feature
+									focal_case focal_case
+									allow_nulls .true
+									filter_fanout_values filter_fanout_values
+									user_specified_constraints_query context_condition_filter_query
+									tie_break_random_seed .null
+									has_hierarchy has_hierarchy
+								)
+								;and the rest of its parameters
+								(declare @(target .true "!QueryInfluentialCasesParameters"))
 
-									(if !tsTimeFeature
-										(assign (assoc
-											react_context_features
-												(call !FilterContextsBySeriesIndex (assoc
-													all_context_features original_react_context_features
-													series_index (get case_values_map ".series_index")
-												))
-										))
-									)
+								||(map
+									(lambda (let
+										(assoc
+											local_cases_map (assoc)
+											case_id (current_value 1)
+											case_values_map (zip needed_features (retrieve_from_entity (current_value 1) needed_features))
+											categorical_action_probabilities_map (assoc)
+											react_context_features react_context_features
+											feature_deviations feature_deviations
+											feature_weights feature_weights
+										)
 
-									;use dynamic deviations subtrainee if present
-									(if (get data_params_map "subtraineeName")
-										(call !UseDynamicDeviationsAndWeights (assoc
-											context_features react_context_features
-											context_values (unzip case_values_map react_context_features)
-											data_params_map data_params_map
-										))
-									)
+										(if !tsTimeFeature
+											(assign (assoc
+												react_context_features
+													(call !FilterContextsBySeriesIndex (assoc
+														all_context_features original_react_context_features
+														series_index (get case_values_map ".series_index")
+													))
+											))
+										)
 
-									(call !InterpolateAndComputeDiffToCaseFullResiduals (assoc
-										accum_predicted_values accum_predicted_values
-										output_categorical_action_probabilities .true
-										case_feature_value (get case_values_map feature)
-										candidate_cases_lists
-											(call !QueryInfluentialCases (assoc
+										;use dynamic deviations subtrainee if present
+										(if (get data_params_map "subtraineeName")
+											(call !UseDynamicDeviationsAndWeights (assoc
 												context_features react_context_features
 												context_values (unzip case_values_map react_context_features)
-												action_feature feature
 												data_params_map data_params_map
-												k_parameter k_parameter
-												dt_parameter dt_parameter
-												feature_weights feature_weights
-												feature_deviations feature_deviations
-												;dynamic deviations are applied above
-												skip_dynamic_deviations .true
-												valid_weight_feature valid_weight_feature
-												weight_feature weight_feature
-												ignore_case
-													;ignore the trained case that is duplicated in !reservoirContainer
-													(if (and (not focal_case) (~ [] case_id) (= !reservoirContainer (first case_id)))
-														(last case_id)
-														case_id
-													)
-												focal_case focal_case
-												fanout_case_id case_id
-												allow_nulls .true
-												filter_fanout_values filter_fanout_values
-												user_specified_constraints_query context_condition_filter_query
-												tie_break_random_seed .null
-												has_hierarchy has_hierarchy
 											))
-									))
-								))
-								;if local_feature_case_id_map is defined, it has all the features in it
-								(if (size local_feature_case_id_map)
-									(get local_feature_case_id_map feature)
+										)
 
-									case_ids
+										(call !InterpolateAndComputeDiffToCaseFullResiduals (assoc
+											accum_predicted_values accum_predicted_values
+											output_categorical_action_probabilities .true
+											case_feature_value (get case_values_map feature)
+											candidate_cases_lists
+												;inline !QueryInfluentialCasesBody, its constant parameters are declared outside of the loop
+												(let
+													(assoc
+														context_features react_context_features
+														context_values (unzip case_values_map react_context_features)
+														ignore_case
+															;ignore the trained case that is duplicated in !reservoirContainer
+															(if (and (not focal_case) (~ [] case_id) (= !reservoirContainer (first case_id)))
+																(last case_id)
+																case_id
+															)
+														fanout_case_id case_id
+														custom_extra_filtering_queries []
+														react_time_series_filter_queries []
+													)
+													@(target .true "!QueryInfluentialCasesBody")
+												)
+										))
+									))
+									;if local_feature_case_id_map is defined, it has all the features in it
+									(if (size local_feature_case_id_map)
+										(get local_feature_case_id_map feature)
+
+										case_ids
+									)
 								)
 							)
 						)
@@ -1490,111 +1529,125 @@
 
 						;iterate over list of cases that have nulls for this feature and predict each one,
 						;output a list of the probability mass that each prediction places on null
-						(map
-							(lambda (let
-								(assoc
-									case_id (current_value 1)
-									case_values_map (zip features_list (retrieve_from_entity (current_value 1) features_list))
-									react_context_features
-										;for time series, remove lag/delta/rate context features that are undefined at this case's series index
-										(if !tsTimeFeature
-											(call !FilterContextsBySeriesIndex (assoc
-												all_context_features all_react_context_features
-												series_index (get case_values_map ".series_index")
-											))
+						(let
+							(assoc
+								;constant parameters of the !QueryInfluentialCasesBody inlined for each case
+								action_feature feature
+								data_params_map data_params_map
+								feature_weights (get data_params_map "featureWeights")
+								valid_weight_feature valid_weight_feature
+								weight_feature weight_feature
+								focal_case focal_case
+								;predicting the probability of nulls, so cases with nulls are needed
+								allow_nulls .true
+								filter_fanout_values filter_fanout_values
+								tie_break_random_seed .null
+								;TODO 26384: Test dependent queries on this metric.
+								has_dependent_features !hasDependentFeatures
+								skip_dynamic_deviations .true
+							)
+							;and the rest of its parameters
+							(declare @(target .true "!QueryInfluentialCasesParameters"))
 
-											all_react_context_features
-										)
-								)
+							(map
+								(lambda (let
+									(assoc
+										case_id (current_value 1)
+										case_values_map (zip features_list (retrieve_from_entity (current_value 1) features_list))
+										react_context_features
+											;for time series, remove lag/delta/rate context features that are undefined at this case's series index
+											(if !tsTimeFeature
+												(call !FilterContextsBySeriesIndex (assoc
+													all_context_features all_react_context_features
+													series_index (get case_values_map ".series_index")
+												))
 
-								;grab a random set of context features when computing robust residuals.
-								;each context feature is independently enabled with a probability of 0.5, which results in the same
-								;distribution of context sets per predicted feature as the binomial selection done in !RunRobustResiduals
-								(if robust_residuals
-									(assign (assoc
-										react_context_features (filter (lambda (< (rand) 0.5)) react_context_features)
-									))
-								)
+												all_react_context_features
+											)
+									)
 
-								;no context features means there is no local data, fall back to the global probability mass of nulls
-								(if (= 0 (size react_context_features))
-									(conclude (get null_probability_mass_map feature))
-								)
-
-								(declare (assoc
-									candidate_cases_lists
-										(call !QueryInfluentialCases (assoc
-											context_features react_context_features
-											context_values (unzip case_values_map react_context_features)
-											action_feature feature
-											data_params_map data_params_map
-											feature_weights (get data_params_map "featureWeights")
-											valid_weight_feature valid_weight_feature
-											weight_feature weight_feature
-											ignore_case case_id
-											focal_case focal_case
-											;predicting the probability of nulls, so cases with nulls are needed
-											allow_nulls .true
-											filter_fanout_values filter_fanout_values
-											tie_break_random_seed .null
-											;TODO 26384: Test dependent queries on this metric.
-											has_dependent_features !hasDependentFeatures
-											skip_dynamic_deviations .true
-										))
-								))
-
-								;no local data means we fall back to the global probability mass of nulls
-								(if (= 0 (size (first candidate_cases_lists)))
-									(conclude (get null_probability_mass_map feature))
-								)
-
-								(declare (assoc
-									candidate_case_weights (get candidate_cases_lists 1)
-									candidate_case_values (last candidate_cases_lists)
-								))
-
-								;if there are perfect matches (infinite weights), only consider those, each weighted equally
-								(if (contains_value candidate_case_weights .infinity)
-									(let
-										(assoc
-											perfect_match_indices
-												(filter
-													(lambda (= .infinity (get candidate_case_weights (current_value))))
-													(indices candidate_case_weights)
-												)
-										)
+									;grab a random set of context features when computing robust residuals.
+									;each context feature is independently enabled with a probability of 0.5, which results in the same
+									;distribution of context sets per predicted feature as the binomial selection done in !RunRobustResiduals
+									(if robust_residuals
 										(assign (assoc
-											candidate_case_values (unzip candidate_case_values perfect_match_indices)
-											candidate_case_weights (map 1 perfect_match_indices)
+											react_context_features (filter (lambda (< (rand) 0.5)) react_context_features)
 										))
 									)
-								)
 
-								(declare (assoc total_weight (apply "+" candidate_case_weights) ))
+									;no context features means there is no local data, fall back to the global probability mass of nulls
+									(if (= 0 (size react_context_features))
+										(conclude (get null_probability_mass_map feature))
+									)
 
-								;output the probability mass of the predicted distribution that is on null
-								(if (> total_weight 0)
-									(/
-										(apply "+"
-											(unzip
-												candidate_case_weights
-												(filter
-													(lambda (= .null (get candidate_case_values (current_value))))
-													(indices candidate_case_values)
+									(declare (assoc
+										candidate_cases_lists
+											;inline !QueryInfluentialCasesBody, its constant parameters are declared outside of the loop
+											(let
+												(assoc
+													context_features react_context_features
+													context_values (unzip case_values_map react_context_features)
+													ignore_case case_id
+													custom_extra_filtering_queries []
+													react_time_series_filter_queries []
+												)
+												@(target .true "!QueryInfluentialCasesBody")
+											)
+									))
+
+									;no local data means we fall back to the global probability mass of nulls
+									(if (= 0 (size (first candidate_cases_lists)))
+										(conclude (get null_probability_mass_map feature))
+									)
+
+									(declare (assoc
+										candidate_case_weights (get candidate_cases_lists 1)
+										candidate_case_values (last candidate_cases_lists)
+									))
+
+									;if there are perfect matches (infinite weights), only consider those, each weighted equally
+									(if (contains_value candidate_case_weights .infinity)
+										(let
+											(assoc
+												perfect_match_indices
+													(filter
+														(lambda (= .infinity (get candidate_case_weights (current_value))))
+														(indices candidate_case_weights)
+													)
+											)
+											(assign (assoc
+												candidate_case_values (unzip candidate_case_values perfect_match_indices)
+												candidate_case_weights (map 1 perfect_match_indices)
+											))
+										)
+									)
+
+									(declare (assoc total_weight (apply "+" candidate_case_weights) ))
+
+									;output the probability mass of the predicted distribution that is on null
+									(if (> total_weight 0)
+										(/
+											(apply "+"
+												(unzip
+													candidate_case_weights
+													(filter
+														(lambda (= .null (get candidate_case_values (current_value))))
+														(indices candidate_case_values)
+													)
 												)
 											)
+											total_weight
 										)
-										total_weight
-									)
 
-									;else all weights are zero, treat all neighbors as equally weighted
-									(/
-										(size (filter (lambda (= .null (current_value))) candidate_case_values))
-										(size candidate_case_values)
+										;else all weights are zero, treat all neighbors as equally weighted
+										(/
+											(size (filter (lambda (= .null (current_value))) candidate_case_values))
+											(size candidate_case_values)
+										)
 									)
-								)
-							))
-							null_case_ids
+								))
+								null_case_ids
+							)
 						)
 					))
 
